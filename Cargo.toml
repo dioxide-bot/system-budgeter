@@ -1,0 +1,44 @@
+[package]
+name = "corealloc"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight anti-cheat-safe Windows CPU and RAM budgeter for gaming"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "corealloc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "corealloc"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.32"
+directories = "5"
+chrono = { version = "0.4", features = ["serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_System_Power",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

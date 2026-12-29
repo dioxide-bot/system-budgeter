@@ -1,0 +1,142 @@
+name: CI & Windows Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    name: Linux Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+  build-windows:
+    name: Windows x64 Build & Package
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --target x86_64-pc-windows-msvc --verbose
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package portable executable and zip bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+
+          $exePath = "target\x86_64-pc-windows-msvc\release\corealloc.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected release binary not found at $exePath"
+          }
+
+          # Standalone portable executable (double-click to run)
+          Copy-Item $exePath "dist\CoreAlloc-Windows-x64.exe"
+
+          # Portable zip bundle with CoreAlloc.exe, README.md, and LICENSE
+          Copy-Item $exePath "staging\CoreAlloc.exe"
+          Copy-Item "README.md" "staging\README.md"
+          Copy-Item "LICENSE" "staging\LICENSE"
+          Compress-Archive -Path "staging\*" -DestinationPath "dist\CoreAlloc-Windows-x64-Portable.zip" -Force
+
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: corealloc-windows-x64
+          path: |
+            dist/CoreAlloc-Windows-x64.exe
+            dist/CoreAlloc-Windows-x64-Portable.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [test-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: corealloc-windows-x64
+          path: release-assets
+
+      - name: Verify release assets
+        run: ls -lh release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "CoreAlloc ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ## CoreAlloc ${{ github.ref_name }} — Anti-Cheat-Safe Windows Game Resource Budgeter
+
+            ### Quick Download (No Coding Required)
+            - **`CoreAlloc-Windows-x64.exe`** — Single-file portable Windows x64 executable. Double-click to run (right-click **Run as Administrator** for full Job Object enforcement and High Performance Power Plan switching).
+            - **`CoreAlloc-Windows-x64-Portable.zip`** — Portable archive containing `CoreAlloc.exe`, `README.md`, and `LICENSE`.
+
+            ### Anti-Cheat Safety Guarantee
+            - **Zero** memory injection, **zero** DLL hooks, **zero** `PROCESS_VM_READ`/`PROCESS_VM_WRITE`, and **zero** kernel drivers.
+            - Never opens handles to Vanguard (`vgc.exe`, `vgtray.exe`), Valorant (`VALORANT-Win64-Shipping.exe`), EasyAntiCheat, BattlEye, or FACEIT when Anti-Cheat Safe Mode is enabled (on by default).
+            - Automatically restores all CPU caps, core affinities, priorities, EcoQoS states, and power plans when toggled off or closed.
+          files: |
+            release-assets/CoreAlloc-Windows-x64.exe
+            release-assets/CoreAlloc-Windows-x64-Portable.zip
