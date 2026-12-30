@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, RefreshKind, System};
 
-use crate::allocator::is_anti_cheat_protected_process;
+use crate::allocator::{is_anti_cheat_protected_process, is_anti_cheat_service};
 use crate::models::{
-    AppBudgetRule, EnforcementAction, EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
+    AppBudgetRule, CoreRestrictionMode, CpuCoreInfo, CpuTopology, EnforcementAction,
+    EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
 };
 use crate::platform::PlatformBackend;
 
@@ -22,27 +24,31 @@ struct SimulatedProcess {
     is_anti_cheat_protected: bool,
     ram_cap_bytes: Option<u64>,
     cpu_cap_pct: Option<f32>,
-    pinned_mask: Option<usize>,
+    assigned_cores: Option<Vec<usize>>,
+    core_mode: CoreRestrictionMode,
     efficiency_mode: bool,
     priority: PriorityClass,
 }
 
 /// Cross-platform fallback and interactive demo simulator backend.
 ///
-/// - When `demo_mode == true`: simulates a 16 GB / 16-thread Windows 11 gaming PC running
-///   Valorant, Riot Vanguard (`vgc.exe`, `vgtray.exe`), Spotify, Discord, and Chrome so users
-///   and reviewers on Linux or Windows can watch RAM trimming & CPU caps react live.
+/// - When `demo_mode == true`: simulates a 16 GB / 16-thread hybrid Windows 11 gaming PC
+///   (4 P-cores w/ SMT + 8 E-cores across 2 LLC/CCD clusters) running Valorant, Riot Vanguard,
+///   Spotify, Discord, and Chrome so users and reviewers can watch both RAM trimming and
+///   live per-core CPU heatmap rebalancing react in real time.
 /// - When `demo_mode == false`: reads real host telemetry via `sysinfo` and simulates
 ///   enforcement bookkeeping safely without touching host processes.
 pub struct MockBackend {
     demo_mode: bool,
     tick_counter: u64,
     total_ram_bytes: u64,
-    logical_cores: usize,
+    topology: CpuTopology,
     sim_processes: Vec<SimulatedProcess>,
     sys: Option<System>,
     high_perf_power: bool,
+    start_with_windows: AtomicBool,
     enforced_apps: HashMap<String, Vec<u32>>,
+    applied_core_masks: HashMap<u32, (Vec<usize>, CoreRestrictionMode)>,
     boosted_games: Vec<u32>,
 }
 
@@ -54,11 +60,13 @@ impl MockBackend {
                 demo_mode: true,
                 tick_counter: 0,
                 total_ram_bytes,
-                logical_cores: 16,
+                topology: Self::build_demo_hybrid_topology(),
                 sim_processes: Self::initial_demo_processes(),
                 sys: None,
                 high_perf_power: false,
+                start_with_windows: AtomicBool::new(false),
                 enforced_apps: HashMap::new(),
+                applied_core_masks: HashMap::new(),
                 boosted_games: Vec::new(),
             }
         } else {
@@ -70,18 +78,117 @@ impl MockBackend {
             );
             sys.refresh_all();
             let total_ram_bytes = sys.total_memory().max(8 * GIB);
-            let logical_cores = sys.cpus().len().max(1);
+            let topology = Self::build_host_topology(&sys);
             Self {
                 demo_mode: false,
                 tick_counter: 0,
                 total_ram_bytes,
-                logical_cores,
+                topology,
                 sim_processes: Vec::new(),
                 sys: Some(sys),
                 high_perf_power: false,
+                start_with_windows: AtomicBool::new(false),
                 enforced_apps: HashMap::new(),
+                applied_core_masks: HashMap::new(),
                 boosted_games: Vec::new(),
             }
+        }
+    }
+
+    /// Builds a realistic 16-thread hybrid + dual-LLC demo CPU topology:
+    /// - Logical cores 0..8: 4 P-cores with SMT (phys 0..4, efficiency_class 1, CCD 0)
+    /// - Logical cores 8..16: 8 E-cores without SMT (phys 4..12, efficiency_class 0, CCD 1)
+    fn build_demo_hybrid_topology() -> CpuTopology {
+        let mut cores = Vec::with_capacity(16);
+        for logical in 0..8 {
+            let phys = (logical / 2) as u16;
+            let is_smt = logical % 2 == 1;
+            cores.push(CpuCoreInfo {
+                logical_index: logical,
+                cpu_set_id: 256 + logical as u32,
+                physical_core_index: phys,
+                efficiency_class: 1,
+                is_p_core: true,
+                is_e_core: false,
+                ccd_index: 0,
+                is_smt_sibling: is_smt,
+                usage_pct: 0.0,
+            });
+        }
+        for offset in 0..8 {
+            let logical = 8 + offset;
+            let phys = (4 + offset) as u16;
+            cores.push(CpuCoreInfo {
+                logical_index: logical,
+                cpu_set_id: 256 + logical as u32,
+                physical_core_index: phys,
+                efficiency_class: 0,
+                is_p_core: false,
+                is_e_core: true,
+                ccd_index: 1,
+                is_smt_sibling: false,
+                usage_pct: 0.0,
+            });
+        }
+
+        CpuTopology {
+            cores,
+            logical_count: 16,
+            physical_count: 12,
+            has_hybrid_cores: true,
+            ccd_count: 2,
+            has_smt: true,
+            cpu_brand: "Intel Core i7-14700K (Simulated 4P+8E / 16T)".to_string(),
+        }
+    }
+
+    fn build_host_topology(sys: &System) -> CpuTopology {
+        let cpus = sys.cpus();
+        let logical_count = cpus.len().max(1);
+        let physical_count = sys
+            .physical_core_count()
+            .unwrap_or(logical_count)
+            .clamp(1, logical_count);
+        let has_smt = logical_count > physical_count;
+        let brand = cpus
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| format!("{}-Thread Host CPU", logical_count));
+
+        let mut cores = Vec::with_capacity(logical_count);
+        for (idx, cpu) in cpus.iter().enumerate() {
+            let (phys, is_smt) = if has_smt && logical_count == physical_count * 2 {
+                ((idx / 2) as u16, idx % 2 == 1)
+            } else if has_smt {
+                ((idx % physical_count) as u16, idx >= physical_count)
+            } else {
+                (idx as u16, false)
+            };
+            cores.push(CpuCoreInfo {
+                logical_index: idx,
+                cpu_set_id: 256 + idx as u32,
+                physical_core_index: phys,
+                efficiency_class: 0,
+                is_p_core: true,
+                is_e_core: false,
+                ccd_index: 0,
+                is_smt_sibling: is_smt,
+                usage_pct: cpu.cpu_usage().clamp(0.0, 100.0),
+            });
+        }
+        if cores.is_empty() {
+            return CpuTopology::flat_fallback(1, brand);
+        }
+
+        CpuTopology {
+            cores,
+            logical_count,
+            physical_count,
+            has_hybrid_cores: false,
+            ccd_count: 1,
+            has_smt,
+            cpu_brand: brand,
         }
     }
 
@@ -98,7 +205,8 @@ impl MockBackend {
                 is_anti_cheat_protected: true,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -113,7 +221,8 @@ impl MockBackend {
                 is_anti_cheat_protected: true,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -127,7 +236,8 @@ impl MockBackend {
                 is_anti_cheat_protected: true,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -142,7 +252,8 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -156,7 +267,8 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -171,7 +283,8 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -185,7 +298,8 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -199,7 +313,8 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -214,7 +329,8 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -228,7 +344,8 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
@@ -243,22 +360,23 @@ impl MockBackend {
                 is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
-                pinned_mask: None,
+                assigned_cores: None,
+                core_mode: CoreRestrictionMode::None,
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
         ]
     }
 
-    fn step_demo_simulation(&mut self) {
+    fn step_demo_simulation(&mut self) -> Vec<f32> {
         self.tick_counter = self.tick_counter.wrapping_add(1);
         let phase = self.tick_counter as f64 * 0.45;
+        let logical_cores = self.topology.logical_count.max(1);
 
         for (idx, proc) in self.sim_processes.iter_mut().enumerate() {
             let wave = ((phase + idx as f64 * 1.1).sin()) as f32;
             let target_ram = match proc.ram_cap_bytes {
                 Some(cap) => {
-                    // Gently hover around 86%..93% of the per-PID share of the RAM cap.
                     let jitter = 0.89 + (wave * 0.035);
                     ((cap as f64) * jitter as f64).max(32.0 * MIB as f64) as u64
                 }
@@ -268,7 +386,6 @@ impl MockBackend {
                 }
             };
 
-            // Smooth convergence so the UI visibly animates trimming and restoration.
             proc.current_ram_bytes =
                 ((proc.current_ram_bytes as f64 * 0.55) + (target_ram as f64 * 0.45)) as u64;
 
@@ -281,13 +398,45 @@ impl MockBackend {
             };
             proc.current_cpu_pct = proc.current_cpu_pct * 0.5 + target_cpu * 0.5;
         }
+
+        // Compute realistic per-core heatmap load reacting directly to assigned core masks!
+        let mut per_core = vec![0.0f32; logical_cores];
+        for (core_idx, slot) in per_core.iter_mut().enumerate() {
+            let idle_wave = (((phase * 0.7) + core_idx as f64 * 0.6).sin() * 1.5) as f32;
+            *slot = (3.5 + idle_wave).max(1.0);
+        }
+
+        let all_cores: Vec<usize> = (0..logical_cores).collect();
+        for (p_idx, proc) in self.sim_processes.iter().enumerate() {
+            let total_core_load = proc.current_cpu_pct * logical_cores as f32;
+            let targets: &[usize] = match &proc.assigned_cores {
+                Some(cores) if !cores.is_empty() => cores.as_slice(),
+                _ => all_cores.as_slice(),
+            };
+            let share = total_core_load / targets.len() as f32;
+            for (pos, &core_idx) in targets.iter().enumerate() {
+                if core_idx < logical_cores {
+                    let jitter =
+                        1.0 + (((phase + (p_idx + pos) as f64 * 0.85).cos()) as f32 * 0.16);
+                    per_core[core_idx] += (share * jitter).max(0.0);
+                }
+            }
+        }
+
+        for (i, load) in per_core.iter_mut().enumerate() {
+            *load = load.clamp(0.0, 100.0);
+            if let Some(core_info) = self.topology.cores.get_mut(i) {
+                core_info.usage_pct = *load;
+            }
+        }
+        per_core
     }
 }
 
 impl PlatformBackend for MockBackend {
     fn snapshot(&mut self) -> SystemSnapshot {
         if self.demo_mode {
-            self.step_demo_simulation();
+            let per_core_usage = self.step_demo_simulation();
             let processes: Vec<ProcessInfo> = self
                 .sim_processes
                 .iter()
@@ -301,7 +450,6 @@ impl PlatformBackend for MockBackend {
                 })
                 .collect();
 
-            // Add ~2.1 GB baseline Windows OS kernel/service overhead.
             let proc_ram: u64 = processes.iter().map(|p| p.ram_bytes).sum();
             let used_ram_bytes = (proc_ram + 2150 * MIB).min(self.total_ram_bytes);
             let total_cpu_pct: f32 = processes
@@ -314,12 +462,14 @@ impl PlatformBackend for MockBackend {
                 total_ram_bytes: self.total_ram_bytes,
                 used_ram_bytes,
                 total_cpu_pct,
-                logical_cores: self.logical_cores,
+                logical_cores: self.topology.logical_count,
                 processes,
                 active_game_detected: None,
                 is_elevated: true,
                 os_name: "Windows 11 Pro (Demo Simulation)".to_string(),
                 is_demo_mode: true,
+                cpu_topology: self.topology.clone(),
+                per_core_usage,
             }
         } else {
             let sys = self.sys.as_mut().expect("sysinfo initialized in live mode");
@@ -335,6 +485,17 @@ impl PlatformBackend for MockBackend {
             let total_ram_bytes = sys.total_memory();
             let used_ram_bytes = sys.used_memory();
             let total_cpu_pct = sys.global_cpu_usage();
+
+            let per_core_usage: Vec<f32> = sys
+                .cpus()
+                .iter()
+                .map(|c| c.cpu_usage().clamp(0.0, 100.0))
+                .collect();
+            for (i, &usage) in per_core_usage.iter().enumerate() {
+                if let Some(core) = self.topology.cores.get_mut(i) {
+                    core.usage_pct = usage;
+                }
+            }
 
             let processes: Vec<ProcessInfo> = sys
                 .processes()
@@ -368,8 +529,14 @@ impl PlatformBackend for MockBackend {
                 is_elevated: false,
                 os_name: os_name.trim().to_string(),
                 is_demo_mode: false,
+                cpu_topology: self.topology.clone(),
+                per_core_usage,
             }
         }
+    }
+
+    fn cpu_topology(&self) -> CpuTopology {
+        self.topology.clone()
     }
 
     fn apply_background_budget(
@@ -378,7 +545,6 @@ impl PlatformBackend for MockBackend {
         app_name: &str,
         rule: &AppBudgetRule,
         ram_limit_bytes: u64,
-        bg_core_mask: usize,
     ) -> Result<EnforcementReport, String> {
         let mut report = EnforcementReport {
             app_name: app_name.to_string(),
@@ -397,7 +563,7 @@ impl PlatformBackend for MockBackend {
         if self.demo_mode {
             for &pid in pids {
                 if let Some(proc) = self.sim_processes.iter_mut().find(|p| p.pid == pid) {
-                    if proc.is_anti_cheat_protected {
+                    if proc.is_anti_cheat_protected || is_anti_cheat_service(&proc.name) {
                         report
                             .actions
                             .push(EnforcementAction::SkippedAntiCheatProtected {
@@ -410,9 +576,6 @@ impl PlatformBackend for MockBackend {
                     }
                     proc.ram_cap_bytes = Some(per_pid_ram);
                     proc.cpu_cap_pct = Some(per_pid_cpu);
-                    if rule.pin_to_background_cores {
-                        proc.pinned_mask = Some(bg_core_mask);
-                    }
                     proc.efficiency_mode = rule.efficiency_mode;
                     proc.priority = rule.priority_class;
                     if rule.trim_working_set && proc.current_ram_bytes > per_pid_ram {
@@ -436,11 +599,6 @@ impl PlatformBackend for MockBackend {
                 .push(EnforcementAction::JobCpuRateCapApplied {
                     cap_pct: rule.cpu_cap_pct.round().clamp(1.0, 100.0) as u32,
                 });
-            if rule.pin_to_background_cores {
-                report.actions.push(EnforcementAction::AffinityPinned {
-                    core_mask: bg_core_mask,
-                });
-            }
             if rule.efficiency_mode {
                 report
                     .actions
@@ -459,6 +617,88 @@ impl PlatformBackend for MockBackend {
         Ok(report)
     }
 
+    fn apply_core_mask(
+        &mut self,
+        pids: &[u32],
+        app_name: &str,
+        core_indices: &[usize],
+        mode: CoreRestrictionMode,
+        is_game_process: bool,
+    ) -> Result<String, String> {
+        if pids.is_empty() {
+            return Ok(format!("No running PIDs for {}", app_name));
+        }
+        if mode == CoreRestrictionMode::None || core_indices.is_empty() {
+            return self.clear_core_mask(pids);
+        }
+        if is_game_process && mode != CoreRestrictionMode::CpuSet {
+            return Err(format!(
+                "Refused {} on game process {} (only low-privilege CPU Set hints are allowed on games)",
+                mode.label(),
+                app_name
+            ));
+        }
+
+        let valid_cores: Vec<usize> = core_indices
+            .iter()
+            .copied()
+            .filter(|&c| c < self.topology.logical_count)
+            .collect();
+        if valid_cores.is_empty() {
+            return Err(format!("No valid logical cores in mask for {}", app_name));
+        }
+
+        let mut applied_count = 0usize;
+        for &pid in pids {
+            if self.demo_mode {
+                if let Some(proc) = self.sim_processes.iter_mut().find(|p| p.pid == pid) {
+                    if is_anti_cheat_service(&proc.name) {
+                        continue;
+                    }
+                    if !is_game_process && proc.is_anti_cheat_protected {
+                        continue;
+                    }
+                    proc.assigned_cores = Some(valid_cores.clone());
+                    proc.core_mode = mode;
+                    self.applied_core_masks
+                        .insert(pid, (valid_cores.clone(), mode));
+                    applied_count += 1;
+                }
+            } else {
+                self.applied_core_masks
+                    .insert(pid, (valid_cores.clone(), mode));
+                applied_count += 1;
+            }
+        }
+
+        Ok(format!(
+            "Simulated {} ({} cores) applied to {} ({} PIDs)",
+            mode.label(),
+            valid_cores.len(),
+            app_name,
+            applied_count
+        ))
+    }
+
+    fn clear_core_mask(&mut self, pids: &[u32]) -> Result<String, String> {
+        let mut cleared = 0usize;
+        for &pid in pids {
+            if self.applied_core_masks.remove(&pid).is_some() {
+                cleared += 1;
+            }
+            if self.demo_mode {
+                if let Some(proc) = self.sim_processes.iter_mut().find(|p| p.pid == pid) {
+                    if proc.assigned_cores.is_some() || proc.core_mode != CoreRestrictionMode::None
+                    {
+                        proc.assigned_cores = None;
+                        proc.core_mode = CoreRestrictionMode::None;
+                    }
+                }
+            }
+        }
+        Ok(format!("Cleared simulated core mask on {} PID(s)", cleared))
+    }
+
     fn boost_unprotected_game(
         &mut self,
         pid: u32,
@@ -466,23 +706,36 @@ impl PlatformBackend for MockBackend {
     ) -> Result<String, String> {
         if self.demo_mode {
             if let Some(proc) = self.sim_processes.iter_mut().find(|p| p.pid == pid) {
-                if proc.is_anti_cheat_protected {
+                if proc.is_anti_cheat_protected || is_anti_cheat_service(&proc.name) {
                     return Err(format!(
                         "Refused to boost anti-cheat protected process {} (PID {})",
                         proc.name, pid
                     ));
                 }
                 proc.priority = PriorityClass::AboveNormal;
-                proc.pinned_mask = Some(game_core_mask);
+                if game_core_mask != 0 {
+                    let indices: Vec<usize> = (0..self.topology.logical_count)
+                        .filter(|&i| (game_core_mask & (1usize << i)) != 0)
+                        .collect();
+                    proc.assigned_cores = Some(indices);
+                    proc.core_mode = CoreRestrictionMode::Affinity;
+                }
             }
         }
         if !self.boosted_games.contains(&pid) {
             self.boosted_games.push(pid);
         }
-        Ok(format!(
-            "Simulated boost applied to PID {} (game core mask 0x{:X}, priority AboveNormal)",
-            pid, game_core_mask
-        ))
+        if game_core_mask == 0 {
+            Ok(format!(
+                "Simulated priority boost applied to PID {} (AboveNormal)",
+                pid
+            ))
+        } else {
+            Ok(format!(
+                "Simulated boost applied to PID {} (game core mask 0x{:X}, priority AboveNormal)",
+                pid, game_core_mask
+            ))
+        }
     }
 
     fn set_high_performance_power(&mut self, enable: bool) -> Result<String, String> {
@@ -494,19 +747,34 @@ impl PlatformBackend for MockBackend {
         }
     }
 
+    fn set_start_with_windows(&self, enable: bool) -> Result<String, String> {
+        self.start_with_windows.store(enable, Ordering::SeqCst);
+        if enable {
+            Ok("Simulated Start with Windows enabled (--minimized)".to_string())
+        } else {
+            Ok("Simulated Start with Windows disabled".to_string())
+        }
+    }
+
+    fn is_start_with_windows_enabled(&self) -> bool {
+        self.start_with_windows.load(Ordering::SeqCst)
+    }
+
     fn restore_all(&mut self) -> Vec<String> {
         let mut restored = Vec::new();
         if self.demo_mode {
             for proc in &mut self.sim_processes {
                 if proc.ram_cap_bytes.is_some()
                     || proc.cpu_cap_pct.is_some()
-                    || proc.pinned_mask.is_some()
+                    || proc.assigned_cores.is_some()
+                    || proc.core_mode != CoreRestrictionMode::None
                     || proc.efficiency_mode
                     || proc.priority != PriorityClass::Normal
                 {
                     proc.ram_cap_bytes = None;
                     proc.cpu_cap_pct = None;
-                    proc.pinned_mask = None;
+                    proc.assigned_cores = None;
+                    proc.core_mode = CoreRestrictionMode::None;
                     proc.efficiency_mode = false;
                     proc.priority = PriorityClass::Normal;
                 }
@@ -518,6 +786,14 @@ impl PlatformBackend for MockBackend {
             restored.push(format!(
                 "Released simulated budgets for: {}",
                 names.join(", ")
+            ));
+        }
+        if !self.applied_core_masks.is_empty() {
+            let count = self.applied_core_masks.len();
+            self.applied_core_masks.clear();
+            restored.push(format!(
+                "Cleared simulated CPU Set / Affinity masks on {} PID(s)",
+                count
             ));
         }
         if !self.boosted_games.is_empty() {
@@ -537,7 +813,7 @@ impl PlatformBackend for MockBackend {
 
     fn backend_name(&self) -> &'static str {
         if self.demo_mode {
-            "Demo Simulator (16 GB / 16 Cores)"
+            "Demo Simulator (16 GB / 16T Hybrid)"
         } else {
             "Host Telemetry (Non-Windows Simulation)"
         }

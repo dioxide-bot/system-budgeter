@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
@@ -11,11 +11,15 @@ use sysinfo::{
 };
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
-    ERROR_SUCCESS, FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FALSE, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectCpuRateControlInformation,
@@ -23,27 +27,36 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Memory::{
     SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
 };
 use windows_sys::Win32::System::Power::{PowerGetActiveScheme, PowerSetActiveScheme};
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows_sys::Win32::System::SystemInformation::{
-    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    CpuSetInformation, GetSystemCpuSetInformation, GetSystemInfo, GlobalMemoryStatusEx,
+    MEMORYSTATUSEX, SYSTEM_CPU_SET_INFORMATION, SYSTEM_INFO,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetPriorityClass, GetProcessAffinityMask, OpenProcess, OpenProcessToken,
-    ProcessPowerThrottling, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation,
+    OpenThread, ProcessPowerThrottling, SetPriorityClass, SetProcessAffinityMask,
+    SetProcessDefaultCpuSets, SetProcessInformation, SetThreadSelectedCpuSets,
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
     IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    PROCESS_SET_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    THREAD_SET_LIMITED_INFORMATION,
 };
 
 use crate::allocator::is_anti_cheat_protected_process;
 use crate::models::{
-    AppBudgetRule, EnforcementAction, EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
+    normalize_exe_name, AppBudgetRule, CoreRestrictionMode, CpuCoreInfo, CpuTopology,
+    EnforcementAction, EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
 };
 use crate::platform::PlatformBackend;
 
@@ -60,8 +73,12 @@ const TRIM_COOLDOWN: Duration = Duration::from_secs(4);
 /// Windows High Performance power scheme (`GUID_MIN_POWER_SAVINGS`).
 const GUID_MIN_POWER_SAVINGS: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
 
+/// Registry Run subkey and value name for Start with Windows (`HKCU\...\Run`).
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "CoreAlloc";
+
 /// Strictly minimal Win32 access mask for managed background apps:
-/// - `PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION`: affinity, priority, EcoQoS
+/// - `PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION`: priority, EcoQoS, affinity
 /// - `PROCESS_SET_QUOTA | PROCESS_TERMINATE`: required by `AssignProcessToJobObject` and
 ///   `SetProcessWorkingSetSizeEx` / `K32EmptyWorkingSet`.
 ///
@@ -71,20 +88,78 @@ const BACKGROUND_FULL_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_SET_INFORMATION
     | PROCESS_SET_QUOTA
     | PROCESS_TERMINATE;
 
-/// Minimal access mask for scheduling-only changes (fallback for background apps and
-/// unprotected game boost). NEVER requests memory read/write or terminate access.
+/// Minimal access mask for scheduling-only changes (fallback for background apps,
+/// Hard Affinity updates, and unprotected game priority boost).
+/// NEVER requests memory read/write or terminate access.
 const SCHEDULING_ONLY_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+
+/// Strictly minimal access mask for Windows CPU Sets (`SetProcessDefaultCpuSets`).
+/// Safe for low-privilege hints; NEVER requests memory read/write, quota, or terminate rights.
+const CPU_SET_MINIMAL_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_SET_LIMITED_INFORMATION;
 
 /// Access mask used during cleanup restoration (affinity, priority, EcoQoS, working-set reset).
 const RESTORE_FULL_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
 
+/// Hard-blocked anti-cheat services & kernel drivers that CoreAlloc MUST NEVER open a handle to,
+/// even with `PROCESS_SET_LIMITED_INFORMATION`.
+const HARD_BLOCKED_ANTI_CHEAT_SERVICES: &[&str] = &[
+    // Riot Vanguard & Riot Client services
+    "vgc",
+    "vgtray",
+    "vgk",
+    "riotclientservices",
+    "riotclientux",
+    "riotclientuxrender",
+    // Easy Anti-Cheat (EAC)
+    "easyanticheat",
+    "easyanticheat_eos",
+    "easyanticheat_x64",
+    "easyanticheat_x86",
+    // BattlEye
+    "beservice",
+    "bedaisy",
+    "battleye",
+    // FACEIT / ESEA
+    "faceit",
+    "faceitservice",
+    "faceitclient",
+    "eseaclient",
+    // PunkBuster / GameGuard / kernel anti-cheat services
+    "pnkbstra",
+    "pnkbstrb",
+    "gamemon",
+    "gamemon64",
+    "xhunter1",
+    "mhyprot2",
+    "hoyokprotect",
+];
+
+/// Returns `true` if `name` is a kernel anti-cheat service/daemon that must ALWAYS be hard-blocked.
+fn is_hard_blocked_anti_cheat_service(name: &str) -> bool {
+    let norm = normalize_exe_name(name);
+    if norm.is_empty() {
+        return false;
+    }
+    HARD_BLOCKED_ANTI_CHEAT_SERVICES.iter().any(|&svc| {
+        norm == svc
+            || norm.starts_with("easyanticheat")
+            || norm.starts_with("battleye")
+            || norm.starts_with("faceitservice")
+    })
+}
+
+/// Encodes a Rust `&str` as a null-terminated UTF-16 wide string for Win32 `*W` APIs.
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// RAII wrapper around a Win32 `HANDLE` guaranteeing leak-free `CloseHandle` on drop.
 struct OwnedHandle(HANDLE);
 
-// SAFETY: Win32 kernel object handles (process, token, and Job Object handles) are process-wide
-// opaque identifiers safe to move or share across threads when synchronized by `Win32Backend`.
+// SAFETY: Win32 kernel object handles (process, thread, snapshot, token, and Job Object handles)
+// are process-wide opaque identifiers safe to move or share across threads when synchronized by `Win32Backend`.
 unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
@@ -113,6 +188,31 @@ impl Drop for OwnedHandle {
     }
 }
 
+/// RAII wrapper around a Win32 Registry `HKEY` guaranteeing `RegCloseKey` on drop.
+struct OwnedRegKey(HKEY);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was opened by `RegOpenKeyExW` or `RegCreateKeyExW`.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Raw CPU Set record extracted from `SYSTEM_CPU_SET_INFORMATION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawCpuSetRecord {
+    id: u32,
+    group: u16,
+    logical_processor_index: u8,
+    core_index: u8,
+    last_level_cache_index: u8,
+    efficiency_class: u8,
+}
+
 /// Active per-application Windows Job Object enforcing a hard CPU rate cap.
 struct ManagedJob {
     handle: OwnedHandle,
@@ -125,21 +225,29 @@ struct ManagedJob {
 #[derive(Clone, Copy, Debug, Default)]
 struct SavedProcessState {
     original_affinity: Option<usize>,
+    affinity_modified: bool,
+    cpu_set_applied: bool,
     original_priority: Option<PROCESS_CREATION_FLAGS>,
     eco_qos_applied: bool,
     working_set_modified: bool,
 }
 
-/// Real Windows OS backend using Job Objects, CPU core affinity pinning, priority classes,
-/// EcoQoS (`ProcessPowerThrottling`), soft working-set caps + trimming, and Power Plan control.
+/// Real Windows OS backend implementing CPU Set Setter-style core control
+/// (`GetSystemCpuSetInformation`, `SetProcessDefaultCpuSets`, `SetThreadSelectedCpuSets`),
+/// conflict-free Hard Affinity switching, Job Objects, priority classes, EcoQoS
+/// (`ProcessPowerThrottling`), soft working-set caps + trimming, Power Plan control, and
+/// `HKCU\...\Run` startup registration.
 ///
 /// Designed to be 100% anti-cheat safe:
 /// - NEVER uses `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_ALL_ACCESS`, or code injection.
-/// - Refuses to open handles to anti-cheat protected processes (Valorant/Vanguard/EAC/BattlEye).
-/// - Automatically restores every modified process, Job Object, and power scheme on `Drop`.
+/// - Hard-blocks anti-cheat services (`vgc`, `vgtray`, `EasyAntiCheat`, `BEService`, `BEDaisy`, `faceitservice`).
+/// - For game processes (`is_game_process == true`), ONLY permits low-privilege Windows CPU Sets
+///   (`PROCESS_SET_LIMITED_INFORMATION` / `THREAD_SET_LIMITED_INFORMATION`).
+/// - Automatically restores every modified process, CPU Set, affinity, Job Object, and power scheme on `Drop`.
 pub struct Win32Backend {
     sys: System,
     elevated: bool,
+    topology: CpuTopology,
     job_objects: HashMap<String, ManagedJob>,
     saved_processes: HashMap<u32, SavedProcessState>,
     saved_power_scheme: Option<GUID>,
@@ -171,16 +279,209 @@ impl Win32Backend {
         );
 
         let elevated = Self::detect_elevation();
+        let cpu_brand = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Windows CPU".to_string());
+        let fallback_cores = {
+            let from_sysinfo = sys.cpus().len();
+            if from_sysinfo > 0 {
+                from_sysinfo
+            } else {
+                Self::query_logical_cores()
+            }
+        };
+        let topology = Self::detect_cpu_topology(fallback_cores, cpu_brand);
 
         Self {
             sys,
             elevated,
+            topology,
             job_objects: HashMap::new(),
             saved_processes: HashMap::new(),
             saved_power_scheme: None,
             last_pid_ram: HashMap::new(),
             last_pid_names: HashMap::new(),
             last_trimmed_at: HashMap::new(),
+        }
+    }
+
+    /// Detects real hardware CPU topology via `GetSystemCpuSetInformation` (two-call buffer sizing
+    /// pattern, stepping through variable-size `SYSTEM_CPU_SET_INFORMATION` records by `record.Size`).
+    /// Falls back cleanly to `CpuTopology::flat_fallback` if the Win32 query fails.
+    pub fn detect_cpu_topology(fallback_logical_cores: usize, cpu_brand: String) -> CpuTopology {
+        let raw_records = Self::query_system_cpu_set_records();
+        if raw_records.is_empty() {
+            let cores = fallback_logical_cores.max(Self::query_logical_cores());
+            return CpuTopology::flat_fallback(cores, cpu_brand);
+        }
+        Self::build_topology_from_raw_records(&raw_records, cpu_brand)
+    }
+
+    /// Queries raw `SYSTEM_CPU_SET_INFORMATION` entries from Windows.
+    fn query_system_cpu_set_records() -> Vec<RawCpuSetRecord> {
+        let mut required_len: u32 = 0;
+
+        // First call: pass NULL buffer to determine required byte size.
+        // SAFETY: Passing NULL buffer with length 0 is the documented Win32 size-query pattern.
+        let first_ok = unsafe {
+            GetSystemCpuSetInformation(ptr::null_mut(), 0, &mut required_len, ptr::null_mut(), 0)
+        };
+        if first_ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_INSUFFICIENT_BUFFER || required_len == 0 {
+                return Vec::new();
+            }
+        }
+        if required_len == 0 {
+            return Vec::new();
+        }
+
+        let mut buffer = vec![0u8; required_len as usize];
+        let mut returned_len: u32 = 0;
+
+        // Second call: populate `SYSTEM_CPU_SET_INFORMATION` records into `buffer`.
+        // SAFETY: `buffer` has `required_len` writable bytes; we parse records via `read_unaligned`
+        // stepping strictly by `record.Size` with bounds validation.
+        let second_ok = unsafe {
+            GetSystemCpuSetInformation(
+                buffer.as_mut_ptr().cast::<SYSTEM_CPU_SET_INFORMATION>(),
+                required_len,
+                &mut returned_len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if second_ok == 0 || returned_len == 0 {
+            return Vec::new();
+        }
+
+        let valid_len = (returned_len as usize).min(buffer.len());
+        let mut records = Vec::new();
+        let mut offset = 0usize;
+        let min_struct_size = size_of::<SYSTEM_CPU_SET_INFORMATION>();
+
+        while offset + min_struct_size <= valid_len {
+            // SAFETY: Bounds checked above (`offset + min_struct_size <= valid_len`), and
+            // `read_unaligned` handles arbitrary byte offsets safely.
+            let entry: SYSTEM_CPU_SET_INFORMATION = unsafe {
+                ptr::read_unaligned(
+                    buffer
+                        .as_ptr()
+                        .add(offset)
+                        .cast::<SYSTEM_CPU_SET_INFORMATION>(),
+                )
+            };
+
+            let step = entry.Size as usize;
+            if step == 0 || offset.saturating_add(step) > valid_len {
+                break;
+            }
+
+            if entry.Type == CpuSetInformation {
+                // SAFETY: `entry.Type == CpuSetInformation` guarantees `Anonymous.CpuSet` is active.
+                let cs = unsafe { entry.Anonymous.CpuSet };
+                records.push(RawCpuSetRecord {
+                    id: cs.Id,
+                    group: cs.Group,
+                    logical_processor_index: cs.LogicalProcessorIndex,
+                    core_index: cs.CoreIndex,
+                    last_level_cache_index: cs.LastLevelCacheIndex,
+                    efficiency_class: cs.EfficiencyClass,
+                });
+            }
+
+            offset += step;
+        }
+
+        records
+    }
+
+    /// Transforms raw `SYSTEM_CPU_SET_INFORMATION` records into a normalized `CpuTopology`,
+    /// identifying Intel hybrid P/E cores (`EfficiencyClass`), AMD multi-CCD / LLC domains
+    /// (`LastLevelCacheIndex`), and SMT/Hyper-Threading sibling threads (`CoreIndex`).
+    fn build_topology_from_raw_records(
+        raw_records: &[RawCpuSetRecord],
+        cpu_brand: String,
+    ) -> CpuTopology {
+        let mut sorted = raw_records.to_vec();
+        sorted.sort_by_key(|r| (r.group, r.logical_processor_index, r.id));
+
+        // Normalize unique `(group, last_level_cache_index)` pairs to sequential `0, 1, ...`.
+        let distinct_llcs: BTreeSet<(u16, u8)> = sorted
+            .iter()
+            .map(|r| (r.group, r.last_level_cache_index))
+            .collect();
+        let llc_map: BTreeMap<(u16, u8), u8> = distinct_llcs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, key)| (key, (idx.min(u8::MAX as usize)) as u8))
+            .collect();
+        let ccd_count = llc_map.len().max(1);
+
+        // Detect Intel/ARM hybrid architectures via distinct `EfficiencyClass` values.
+        let distinct_eff: BTreeSet<u8> = sorted.iter().map(|r| r.efficiency_class).collect();
+        let has_hybrid_cores = distinct_eff.len() > 1;
+        let max_eff = distinct_eff.iter().copied().max().unwrap_or(0);
+
+        // Normalize `(group, core_index)` pairs to sequential physical core indices & detect SMT.
+        let mut core_to_phys: HashMap<(u16, u8), u16> = HashMap::new();
+        let mut core_thread_counts: HashMap<(u16, u8), usize> = HashMap::new();
+        let mut has_smt = false;
+
+        let mut cores = Vec::with_capacity(sorted.len());
+        for (logical_index, rec) in sorted.iter().enumerate() {
+            let core_key = (rec.group, rec.core_index);
+            let next_phys_id = core_to_phys.len() as u16;
+            let physical_core_index = *core_to_phys.entry(core_key).or_insert(next_phys_id);
+
+            let seen_on_core = core_thread_counts.entry(core_key).or_insert(0);
+            let is_smt_sibling = *seen_on_core > 0;
+            *seen_on_core += 1;
+            if is_smt_sibling {
+                has_smt = true;
+            }
+
+            let ccd_index = llc_map
+                .get(&(rec.group, rec.last_level_cache_index))
+                .copied()
+                .unwrap_or(0);
+
+            let (is_p_core, is_e_core) = if has_hybrid_cores {
+                (
+                    rec.efficiency_class == max_eff,
+                    rec.efficiency_class < max_eff,
+                )
+            } else {
+                (true, false)
+            };
+
+            cores.push(CpuCoreInfo {
+                logical_index,
+                cpu_set_id: rec.id,
+                physical_core_index,
+                efficiency_class: rec.efficiency_class,
+                is_p_core,
+                is_e_core,
+                ccd_index,
+                is_smt_sibling,
+                usage_pct: 0.0,
+            });
+        }
+
+        let logical_count = cores.len();
+        let physical_count = core_to_phys.len().max(1);
+
+        CpuTopology {
+            cores,
+            logical_count,
+            physical_count,
+            has_hybrid_cores,
+            ccd_count,
+            has_smt,
+            cpu_brand,
         }
     }
 
@@ -237,6 +538,115 @@ impl Win32Backend {
             GetSystemInfo(&mut info);
             (info.dwNumberOfProcessors as usize).max(1)
         }
+    }
+
+    /// Takes a single Toolhelp thread snapshot and groups thread IDs for every PID in `target_pids`.
+    fn snapshot_threads_for_pids(target_pids: &HashSet<u32>) -> HashMap<u32, Vec<u32>> {
+        let mut by_pid: HashMap<u32, Vec<u32>> = HashMap::new();
+        if target_pids.is_empty() {
+            return by_pid;
+        }
+
+        // SAFETY: `TH32CS_SNAPTHREAD` snapshots system threads; handle is immediately wrapped in `OwnedHandle`.
+        let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        let Some(snap) = OwnedHandle::from_raw(raw_snap) else {
+            return by_pid;
+        };
+
+        // SAFETY: `THREADENTRY32` is zero-initialized with `dwSize` set to its exact struct size.
+        unsafe {
+            let mut entry: THREADENTRY32 = zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+
+            if Thread32First(snap.raw(), &mut entry) != 0 {
+                loop {
+                    if target_pids.contains(&entry.th32OwnerProcessID) {
+                        by_pid
+                            .entry(entry.th32OwnerProcessID)
+                            .or_default()
+                            .push(entry.th32ThreadID);
+                    }
+                    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                    if Thread32Next(snap.raw(), &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        by_pid
+    }
+
+    /// Applies (or clears when `cpu_set_ids` is empty) `SetThreadSelectedCpuSets` on each thread
+    /// using strictly minimal `THREAD_SET_LIMITED_INFORMATION`.
+    fn apply_thread_cpu_sets(tids: &[u32], cpu_set_ids: &[u32]) -> usize {
+        let mut updated = 0usize;
+        let (ids_ptr, ids_len) = if cpu_set_ids.is_empty() {
+            (ptr::null(), 0u32)
+        } else {
+            (cpu_set_ids.as_ptr(), cpu_set_ids.len() as u32)
+        };
+
+        for &tid in tids {
+            // SAFETY: Minimal `THREAD_SET_LIMITED_INFORMATION` handle wrapped in RAII `OwnedHandle`.
+            let raw_thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, tid) };
+            let Some(thread_handle) = OwnedHandle::from_raw(raw_thread) else {
+                continue;
+            };
+            // SAFETY: `thread_handle.raw()` is valid and `(ids_ptr, ids_len)` points to `cpu_set_ids`.
+            if unsafe { SetThreadSelectedCpuSets(thread_handle.raw(), ids_ptr, ids_len) } != 0 {
+                updated += 1;
+            }
+        }
+
+        updated
+    }
+
+    /// Clears process default CPU Sets AND per-thread selected CPU Sets for `pid`.
+    /// Returns `true` if either the process default or any thread CPU Set was cleared.
+    fn clear_pid_cpu_sets(pid: u32, tids: &[u32]) -> bool {
+        let mut cleared = false;
+
+        // SAFETY: Minimal `PROCESS_SET_LIMITED_INFORMATION` handle wrapped in RAII `OwnedHandle`.
+        let raw_proc = unsafe { OpenProcess(CPU_SET_MINIMAL_ACCESS, FALSE, pid) };
+        if let Some(proc_handle) = OwnedHandle::from_raw(raw_proc) {
+            // SAFETY: Passing `(null, 0)` clears any default CPU Sets on the process.
+            if unsafe { SetProcessDefaultCpuSets(proc_handle.raw(), ptr::null(), 0) } != 0 {
+                cleared = true;
+            }
+        }
+
+        if Self::apply_thread_cpu_sets(tids, &[]) > 0 {
+            cleared = true;
+        }
+
+        cleared
+    }
+
+    /// Restores a previously modified Hard Affinity mask for `pid` (falling back to the OS
+    /// `system_affinity_mask` if `original_affinity` was not saved). Ignores `ACCESS_DENIED`.
+    fn clear_pid_affinity(pid: u32, original_affinity: Option<usize>) -> bool {
+        // SAFETY: Non-memory-invasive scheduling handle wrapped in `OwnedHandle`.
+        let raw_proc = unsafe { OpenProcess(SCHEDULING_ONLY_ACCESS, FALSE, pid) };
+        let Some(proc_handle) = OwnedHandle::from_raw(raw_proc) else {
+            return false;
+        };
+
+        let mut proc_mask: usize = 0;
+        let mut sys_mask: usize = 0;
+        let got_mask = unsafe {
+            GetProcessAffinityMask(proc_handle.raw(), &mut proc_mask, &mut sys_mask) != 0
+        };
+
+        let restore_mask = match (original_affinity, got_mask) {
+            (Some(orig), true) if (orig & sys_mask) != 0 => orig & sys_mask,
+            (Some(orig), false) if orig != 0 => orig,
+            (_, true) if sys_mask != 0 => sys_mask,
+            _ => return false,
+        };
+
+        // SAFETY: `proc_handle.raw()` has `PROCESS_SET_INFORMATION` and `restore_mask` is valid.
+        unsafe { SetProcessAffinityMask(proc_handle.raw(), restore_mask) != 0 }
     }
 
     /// Converts CoreAlloc's `PriorityClass` enum to the corresponding Win32 priority class constant.
@@ -416,7 +826,8 @@ impl Win32Backend {
         (min_ws, max_ws)
     }
 
-    /// Returns `true` if `pid` must never be opened or modified (kernel/system/self/anti-cheat).
+    /// Returns `Some(reason)` if `pid` must NEVER be opened for background budgeting or boost
+    /// (system kernel PIDs, self, anti-cheat services, or anti-cheat protected games).
     fn is_forbidden_pid(&self, pid: u32) -> Option<String> {
         if pid == 0 || pid == 4 {
             return Some(format!("System kernel PID {} is protected", pid));
@@ -425,7 +836,7 @@ impl Win32Backend {
             return Some("Refused to throttle CoreAlloc's own process".to_string());
         }
         if let Some(name) = self.last_pid_names.get(&pid) {
-            if is_anti_cheat_protected_process(name) {
+            if is_hard_blocked_anti_cheat_service(name) || is_anti_cheat_protected_process(name) {
                 return Some(format!(
                     "Refused to open anti-cheat protected process '{}' (PID {})",
                     name, pid
@@ -433,6 +844,57 @@ impl Win32Backend {
             }
         }
         None
+    }
+
+    /// Defense-in-depth check specifically for `apply_core_mask` / `clear_core_mask`.
+    /// - ALWAYS blocks kernel PIDs (0, 4), self, and anti-cheat services (`vgc`, `vgtray`,
+    ///   `EasyAntiCheat`, `BEService`, `BEDaisy`, `faceitservice`, etc.).
+    /// - For non-game processes (`is_game_process == false`), also blocks anti-cheat protected processes.
+    /// - For game processes (`is_game_process == true`), allows low-privilege `CoreRestrictionMode::CpuSet`
+    ///   on the game executable while still hard-blocking all anti-cheat services.
+    fn is_forbidden_core_mask_pid(&self, pid: u32, is_game_process: bool) -> Option<String> {
+        if pid == 0 || pid == 4 {
+            return Some(format!("System kernel PID {} is protected", pid));
+        }
+        if pid == std::process::id() {
+            return Some("Refused to modify CoreAlloc's own process".to_string());
+        }
+        if let Some(name) = self.last_pid_names.get(&pid) {
+            if is_hard_blocked_anti_cheat_service(name) {
+                return Some(format!(
+                    "Hard-blocked anti-cheat service '{}' (PID {})",
+                    name, pid
+                ));
+            }
+            if !is_game_process && is_anti_cheat_protected_process(name) {
+                return Some(format!(
+                    "Refused to apply background core mask to anti-cheat protected process '{}' (PID {})",
+                    name, pid
+                ));
+            }
+        }
+        None
+    }
+
+    /// Queries the full path of the currently running CoreAlloc executable via `GetModuleFileNameW`.
+    fn current_executable_path() -> Result<String, String> {
+        let mut buf: Vec<u16> = vec![0u16; 260];
+        loop {
+            // SAFETY: Passing NULL `hModule` retrieves the current executable's path into `buf`.
+            let len =
+                unsafe { GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
+            if len == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("GetModuleFileNameW failed (Win32 error {})", err));
+            }
+            if (len as usize) < buf.len() {
+                return Ok(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+            if buf.len() >= 32_768 {
+                return Err("Executable path exceeds maximum Windows path length".to_string());
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
     }
 }
 
@@ -449,14 +911,28 @@ impl PlatformBackend for Win32Backend {
         let (total_ram_bytes, used_ram_bytes) = Self::query_physical_memory()
             .unwrap_or_else(|| (self.sys.total_memory(), self.sys.used_memory()));
 
-        let logical_cores = {
-            let from_sysinfo = self.sys.cpus().len();
-            if from_sysinfo > 0 {
-                from_sysinfo
-            } else {
-                Self::query_logical_cores()
-            }
-        };
+        let mut per_core_usage: Vec<f32> = self
+            .sys
+            .cpus()
+            .iter()
+            .map(|c| {
+                let u = c.cpu_usage();
+                if u.is_finite() {
+                    u.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        let logical_cores = self.topology.logical_count.max(per_core_usage.len()).max(1);
+
+        if per_core_usage.len() < self.topology.cores.len() {
+            per_core_usage.resize(self.topology.cores.len(), 0.0);
+        }
+        for (i, core) in self.topology.cores.iter_mut().enumerate() {
+            core.usage_pct = per_core_usage.get(i).copied().unwrap_or(0.0);
+        }
 
         let total_cpu_pct = self.sys.global_cpu_usage().clamp(0.0, 100.0);
         let core_divisor = logical_cores as f32;
@@ -470,7 +946,8 @@ impl PlatformBackend for Win32Backend {
             let name = proc_info.name().to_string_lossy().into_owned();
             let ram_bytes = proc_info.memory();
             let cpu_pct = (proc_info.cpu_usage() / core_divisor).clamp(0.0, 100.0);
-            let protected = is_anti_cheat_protected_process(&name);
+            let protected =
+                is_hard_blocked_anti_cheat_service(&name) || is_anti_cheat_protected_process(&name);
 
             self.last_pid_ram.insert(pid_u32, ram_bytes);
             self.last_pid_names.insert(pid_u32, name.clone());
@@ -501,7 +978,13 @@ impl PlatformBackend for Win32Backend {
             is_elevated: self.elevated,
             os_name,
             is_demo_mode: false,
+            cpu_topology: self.topology.clone(),
+            per_core_usage,
         }
+    }
+
+    fn cpu_topology(&self) -> CpuTopology {
+        self.topology.clone()
     }
 
     fn apply_background_budget(
@@ -510,7 +993,6 @@ impl PlatformBackend for Win32Backend {
         app_name: &str,
         rule: &AppBudgetRule,
         ram_limit_bytes: u64,
-        bg_core_mask: usize,
     ) -> Result<EnforcementReport, String> {
         let mut report = EnforcementReport {
             app_name: app_name.to_string(),
@@ -543,8 +1025,6 @@ impl PlatformBackend for Win32Backend {
         let now = Instant::now();
 
         let mut any_job_assigned = false;
-        let mut any_affinity_pinned = false;
-        let mut last_effective_mask = bg_core_mask;
         let mut any_eco_qos = false;
         let mut any_priority_set = false;
         let mut any_ram_cap_set = false;
@@ -601,12 +1081,12 @@ impl PlatformBackend for Win32Backend {
                             job.ineligible_pids.insert(pid);
                             if err == ERROR_ACCESS_DENIED {
                                 report.warnings.push(format!(
-                                    "PID {}: already in an incompatible/sandboxed Job Object (ERROR_ACCESS_DENIED); applying affinity/priority/EcoQoS fallback",
+                                    "PID {}: already in an incompatible/sandboxed Job Object (ERROR_ACCESS_DENIED); applying priority/EcoQoS/CPU Set fallback",
                                     pid
                                 ));
                             } else {
                                 report.warnings.push(format!(
-                                    "PID {}: AssignProcessToJobObject failed (Win32 error {}); applying affinity/priority/EcoQoS fallback",
+                                    "PID {}: AssignProcessToJobObject failed (Win32 error {}); applying priority/EcoQoS/CPU Set fallback",
                                     pid, err
                                 ));
                             }
@@ -617,35 +1097,7 @@ impl PlatformBackend for Win32Backend {
 
             let saved = self.saved_processes.entry(pid).or_default();
 
-            // 3. CPU Core Pinning (`GetProcessAffinityMask` + `SetProcessAffinityMask`).
-            let mut proc_mask: usize = 0;
-            let mut sys_mask: usize = 0;
-            // SAFETY: `proc_handle.raw()` has `PROCESS_QUERY_LIMITED_INFORMATION`.
-            let got_affinity = unsafe {
-                GetProcessAffinityMask(proc_handle.raw(), &mut proc_mask, &mut sys_mask) != 0
-            };
-            if got_affinity && saved.original_affinity.is_none() && proc_mask != 0 {
-                saved.original_affinity = Some(proc_mask);
-            }
-
-            if rule.pin_to_background_cores {
-                let effective_mask = if got_affinity {
-                    Self::sanitize_affinity_mask(bg_core_mask, sys_mask)
-                } else {
-                    bg_core_mask.max(1)
-                };
-                // SAFETY: `proc_handle.raw()` has `PROCESS_SET_INFORMATION` and `effective_mask`
-                // is strictly a non-zero subset of `sys_mask`.
-                if unsafe { SetProcessAffinityMask(proc_handle.raw(), effective_mask) } != 0 {
-                    any_affinity_pinned = true;
-                    last_effective_mask = effective_mask;
-                    pid_succeeded = true;
-                }
-            } else if let Some(orig_mask) = saved.original_affinity {
-                let _ = unsafe { SetProcessAffinityMask(proc_handle.raw(), orig_mask) };
-            }
-
-            // 4. Priority Class (`GetPriorityClass` + `SetPriorityClass`).
+            // 3. Priority Class (`GetPriorityClass` + `SetPriorityClass`).
             if saved.original_priority.is_none() {
                 // SAFETY: `proc_handle.raw()` has `PROCESS_QUERY_LIMITED_INFORMATION`.
                 let orig_prio = unsafe { GetPriorityClass(proc_handle.raw()) };
@@ -659,7 +1111,7 @@ impl PlatformBackend for Win32Backend {
                 pid_succeeded = true;
             }
 
-            // 5. Windows 10/11 Efficiency Mode / EcoQoS (`ProcessPowerThrottling`).
+            // 4. Windows 10/11 Efficiency Mode / EcoQoS (`ProcessPowerThrottling`).
             if rule.efficiency_mode {
                 if Self::set_eco_qos(&proc_handle, true) {
                     saved.eco_qos_applied = true;
@@ -670,7 +1122,7 @@ impl PlatformBackend for Win32Backend {
                 saved.eco_qos_applied = false;
             }
 
-            // 6. Soft RAM Working Set Cap & Trimming (never hard-OOM-crashes background apps).
+            // 5. Soft RAM Working Set Cap & Trimming (never hard-OOM-crashes background apps).
             if has_quota_rights && ram_limit_bytes > 0 {
                 // SAFETY: Soft bounds (`HARDWS_MIN_DISABLE | HARDWS_MAX_DISABLE`) with >= 64 MiB
                 // floor and >= 64 MiB gap gently page excess memory without crashing the app.
@@ -728,11 +1180,6 @@ impl PlatformBackend for Win32Backend {
                     cap_pct: rule.cpu_cap_pct.round().clamp(1.0, 100.0) as u32,
                 });
         }
-        if any_affinity_pinned {
-            report.actions.push(EnforcementAction::AffinityPinned {
-                core_mask: last_effective_mask,
-            });
-        }
         if any_eco_qos {
             report
                 .actions
@@ -748,6 +1195,290 @@ impl PlatformBackend for Win32Backend {
         }
 
         Ok(report)
+    }
+
+    fn apply_core_mask(
+        &mut self,
+        pids: &[u32],
+        app_name: &str,
+        core_indices: &[usize],
+        mode: CoreRestrictionMode,
+        is_game_process: bool,
+    ) -> Result<String, String> {
+        if pids.is_empty() {
+            return Ok(format!("No running PIDs for '{}'", app_name));
+        }
+
+        if mode == CoreRestrictionMode::None {
+            return self.clear_core_mask(pids);
+        }
+
+        if core_indices.is_empty() {
+            return Err(format!(
+                "Core mask for '{}' has no logical cores selected",
+                app_name
+            ));
+        }
+
+        // Anti-cheat safety invariant: game processes may ONLY use low-privilege Windows CPU Sets.
+        if is_game_process && mode != CoreRestrictionMode::CpuSet {
+            return Err(format!(
+                "Anti-cheat safety: '{}' only permits low-privilege CPU Set mode (Hard Affinity blocked on game processes)",
+                app_name
+            ));
+        }
+
+        let pid_set: HashSet<u32> = pids.iter().copied().collect();
+        let threads_by_pid = Self::snapshot_threads_for_pids(&pid_set);
+
+        match mode {
+            CoreRestrictionMode::CpuSet => {
+                let cpu_set_ids = self.topology.cpu_set_ids_for(core_indices);
+                if cpu_set_ids.is_empty() {
+                    return Err(format!(
+                        "No valid Windows CPU Set IDs resolved for '{}' (requested {} core(s))",
+                        app_name,
+                        core_indices.len()
+                    ));
+                }
+
+                let mut succeeded_pids = 0usize;
+                let mut total_threads_updated = 0usize;
+                let mut access_denied_pids = Vec::new();
+                let mut skipped_reasons = Vec::new();
+
+                for &pid in pids {
+                    if let Some(reason) = self.is_forbidden_core_mask_pid(pid, is_game_process) {
+                        skipped_reasons.push(reason);
+                        continue;
+                    }
+
+                    // Step 1 (conflict-free mode switch): if we previously set Hard Affinity on
+                    // this PID, restore its affinity mask first so Affinity and CPU Sets never fight.
+                    let had_affinity = self
+                        .saved_processes
+                        .get(&pid)
+                        .map(|s| s.affinity_modified)
+                        .unwrap_or(false);
+                    if had_affinity {
+                        let orig = self
+                            .saved_processes
+                            .get(&pid)
+                            .and_then(|s| s.original_affinity);
+                        if Self::clear_pid_affinity(pid, orig) {
+                            if let Some(saved) = self.saved_processes.get_mut(&pid) {
+                                saved.affinity_modified = false;
+                            }
+                        }
+                    }
+
+                    // Step 2: Open with strictly minimal `PROCESS_SET_LIMITED_INFORMATION`.
+                    // NEVER `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, or `PROCESS_ALL_ACCESS`.
+                    let raw_proc = unsafe { OpenProcess(CPU_SET_MINIMAL_ACCESS, FALSE, pid) };
+                    let Some(proc_handle) = OwnedHandle::from_raw(raw_proc) else {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_INVALID_PARAMETER {
+                            continue; // Process exited between snapshot and enforcement.
+                        }
+                        if err == ERROR_ACCESS_DENIED {
+                            access_denied_pids.push(pid);
+                        }
+                        continue;
+                    };
+
+                    // Step 3: Set process default CPU Sets for future threads.
+                    // SAFETY: `proc_handle.raw()` has `PROCESS_SET_LIMITED_INFORMATION` and
+                    // `cpu_set_ids` is a non-empty slice of valid OS CPU Set IDs.
+                    let proc_ok = unsafe {
+                        SetProcessDefaultCpuSets(
+                            proc_handle.raw(),
+                            cpu_set_ids.as_ptr(),
+                            cpu_set_ids.len() as u32,
+                        ) != 0
+                    };
+
+                    // Step 4: Move all existing threads onto the selected CPU Sets immediately.
+                    let tids = threads_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                    let threads_updated = Self::apply_thread_cpu_sets(tids, &cpu_set_ids);
+                    total_threads_updated += threads_updated;
+
+                    if proc_ok || threads_updated > 0 {
+                        let saved = self.saved_processes.entry(pid).or_default();
+                        saved.cpu_set_applied = true;
+                        succeeded_pids += 1;
+                    } else {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_ACCESS_DENIED || is_game_process {
+                            access_denied_pids.push(pid);
+                        }
+                    }
+                }
+
+                if succeeded_pids > 0 {
+                    Ok(format!(
+                        "Applied CPU Set ({} core(s)) to '{}' ({} PID(s), {} thread(s))",
+                        cpu_set_ids.len(),
+                        app_name,
+                        succeeded_pids,
+                        total_threads_updated
+                    ))
+                } else if is_game_process && !access_denied_pids.is_empty() {
+                    Ok(format!(
+                        "Vanguard/OS protected '{}' (background isolation active)",
+                        app_name
+                    ))
+                } else if !skipped_reasons.is_empty() {
+                    Err(skipped_reasons.join("; "))
+                } else if !access_denied_pids.is_empty() {
+                    Err(format!(
+                        "Access denied applying CPU Set to '{}' (PIDs {:?})",
+                        app_name, access_denied_pids
+                    ))
+                } else {
+                    Ok(format!("No active processes updated for '{}'", app_name))
+                }
+            }
+            CoreRestrictionMode::Affinity => {
+                let requested_mask = CpuTopology::indices_to_bitmask(core_indices);
+                if requested_mask == 0 {
+                    return Err(format!(
+                        "Core mask for '{}' produced an empty affinity bitmask",
+                        app_name
+                    ));
+                }
+
+                let mut succeeded_pids = 0usize;
+                let mut last_effective_mask = requested_mask;
+                let mut access_denied_pids = Vec::new();
+                let mut skipped_reasons = Vec::new();
+
+                for &pid in pids {
+                    if let Some(reason) = self.is_forbidden_core_mask_pid(pid, false) {
+                        skipped_reasons.push(reason);
+                        continue;
+                    }
+
+                    // Step 1 (conflict-free mode switch): clear any prior process/thread CPU Sets
+                    // before applying Hard Affinity.
+                    let tids = threads_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                    Self::clear_pid_cpu_sets(pid, tids);
+                    if let Some(saved) = self.saved_processes.get_mut(&pid) {
+                        saved.cpu_set_applied = false;
+                    }
+
+                    // Step 2: Open with non-memory-invasive scheduling rights.
+                    let raw_proc = unsafe { OpenProcess(SCHEDULING_ONLY_ACCESS, FALSE, pid) };
+                    let Some(proc_handle) = OwnedHandle::from_raw(raw_proc) else {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_INVALID_PARAMETER {
+                            continue;
+                        }
+                        if err == ERROR_ACCESS_DENIED {
+                            access_denied_pids.push(pid);
+                        }
+                        continue;
+                    };
+
+                    let saved = self.saved_processes.entry(pid).or_default();
+
+                    let mut proc_mask: usize = 0;
+                    let mut sys_mask: usize = 0;
+                    // SAFETY: `proc_handle.raw()` has `PROCESS_QUERY_LIMITED_INFORMATION`.
+                    let got_affinity = unsafe {
+                        GetProcessAffinityMask(proc_handle.raw(), &mut proc_mask, &mut sys_mask)
+                            != 0
+                    };
+                    if got_affinity && saved.original_affinity.is_none() && proc_mask != 0 {
+                        saved.original_affinity = Some(proc_mask);
+                    }
+
+                    let effective_mask = if got_affinity {
+                        Self::sanitize_affinity_mask(requested_mask, sys_mask)
+                    } else {
+                        requested_mask
+                    };
+
+                    // SAFETY: `proc_handle.raw()` has `PROCESS_SET_INFORMATION` and `effective_mask`
+                    // is a valid non-zero subset of `sys_mask`.
+                    if unsafe { SetProcessAffinityMask(proc_handle.raw(), effective_mask) } != 0 {
+                        saved.affinity_modified = true;
+                        last_effective_mask = effective_mask;
+                        succeeded_pids += 1;
+                    }
+                }
+
+                if succeeded_pids > 0 {
+                    Ok(format!(
+                        "Applied Hard Affinity 0x{:X} to '{}' ({} PID(s))",
+                        last_effective_mask, app_name, succeeded_pids
+                    ))
+                } else if !skipped_reasons.is_empty() {
+                    Err(skipped_reasons.join("; "))
+                } else if !access_denied_pids.is_empty() {
+                    Err(format!(
+                        "Access denied applying Hard Affinity to '{}' (PIDs {:?})",
+                        app_name, access_denied_pids
+                    ))
+                } else {
+                    Ok(format!("No active processes updated for '{}'", app_name))
+                }
+            }
+            CoreRestrictionMode::None => self.clear_core_mask(pids),
+        }
+    }
+
+    fn clear_core_mask(&mut self, pids: &[u32]) -> Result<String, String> {
+        if pids.is_empty() {
+            return Ok("No PIDs specified to clear core mask".to_string());
+        }
+
+        let pid_set: HashSet<u32> = pids.iter().copied().collect();
+        let threads_by_pid = Self::snapshot_threads_for_pids(&pid_set);
+
+        let mut cleared_pids = 0usize;
+
+        for &pid in pids {
+            if pid == 0 || pid == 4 || pid == std::process::id() {
+                continue;
+            }
+            if let Some(name) = self.last_pid_names.get(&pid) {
+                if is_hard_blocked_anti_cheat_service(name) {
+                    continue;
+                }
+            }
+
+            let tids = threads_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+
+            let cleared_cpu_set = Self::clear_pid_cpu_sets(pid, tids);
+
+            let (had_affinity, orig_affinity) = self
+                .saved_processes
+                .get(&pid)
+                .map(|s| (s.affinity_modified, s.original_affinity))
+                .unwrap_or((false, None));
+
+            let cleared_affinity = if had_affinity {
+                Self::clear_pid_affinity(pid, orig_affinity)
+            } else {
+                false
+            };
+
+            if let Some(saved) = self.saved_processes.get_mut(&pid) {
+                saved.cpu_set_applied = false;
+                if cleared_affinity {
+                    saved.affinity_modified = false;
+                }
+            }
+
+            if cleared_cpu_set || cleared_affinity {
+                cleared_pids += 1;
+            }
+        }
+
+        Ok(format!(
+            "Cleared CPU Sets & Affinity on {} process(es)",
+            cleared_pids
+        ))
     }
 
     fn boost_unprotected_game(
@@ -785,26 +1516,26 @@ impl PlatformBackend for Win32Backend {
             }
         }
 
-        // Save original affinity and resolve a valid game core mask.
-        let mut proc_mask: usize = 0;
-        let mut sys_mask: usize = 0;
-        let got_affinity = unsafe {
-            GetProcessAffinityMask(proc_handle.raw(), &mut proc_mask, &mut sys_mask) != 0
-        };
-        if got_affinity && saved.original_affinity.is_none() && proc_mask != 0 {
-            saved.original_affinity = Some(proc_mask);
-        }
-
         let priority_ok = unsafe { SetPriorityClass(proc_handle.raw(), HIGH_PRIORITY_CLASS) != 0 };
 
         let mut affinity_note = String::new();
         if game_core_mask != 0 {
+            let mut proc_mask: usize = 0;
+            let mut sys_mask: usize = 0;
+            let got_affinity = unsafe {
+                GetProcessAffinityMask(proc_handle.raw(), &mut proc_mask, &mut sys_mask) != 0
+            };
+            if got_affinity && saved.original_affinity.is_none() && proc_mask != 0 {
+                saved.original_affinity = Some(proc_mask);
+            }
+
             let effective_mask = if got_affinity {
                 Self::sanitize_affinity_mask(game_core_mask, sys_mask)
             } else {
                 game_core_mask
             };
             if unsafe { SetProcessAffinityMask(proc_handle.raw(), effective_mask) } != 0 {
+                saved.affinity_modified = true;
                 affinity_note = format!(", pinned to core mask 0x{:X}", effective_mask);
             }
         }
@@ -871,6 +1602,123 @@ impl PlatformBackend for Win32Backend {
         }
     }
 
+    fn set_start_with_windows(&self, enable: bool) -> Result<String, String> {
+        let subkey_w = to_wide_null(RUN_SUBKEY);
+        let value_name_w = to_wide_null(RUN_VALUE_NAME);
+
+        if enable {
+            let exe_path = Self::current_executable_path()?;
+            let command = format!("\"{}\" --minimized", exe_path);
+            let command_w = to_wide_null(&command);
+            let byte_len = (command_w.len() * size_of::<u16>()) as u32;
+
+            let mut hkey: HKEY = ptr::null_mut();
+            // SAFETY: Creating/opening current user's Run key with `KEY_SET_VALUE`; closed via `OwnedRegKey`.
+            let err = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey_w.as_ptr(),
+                    0,
+                    ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    ptr::null(),
+                    &mut hkey,
+                    ptr::null_mut(),
+                )
+            };
+            if err != ERROR_SUCCESS {
+                return Err(format!(
+                    "Failed to open HKCU Run registry key (Win32 error {})",
+                    err
+                ));
+            }
+            let _key = OwnedRegKey(hkey);
+
+            // SAFETY: `command_w` is null-terminated UTF-16 and `byte_len` includes the trailing null u16.
+            let set_err = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    value_name_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    command_w.as_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
+            if set_err != ERROR_SUCCESS {
+                return Err(format!(
+                    "RegSetValueExW('CoreAlloc') failed (Win32 error {})",
+                    set_err
+                ));
+            }
+
+            Ok(format!("Enabled Start with Windows ({})", command))
+        } else {
+            let mut hkey: HKEY = ptr::null_mut();
+            // SAFETY: Opening current user's Run key with `KEY_SET_VALUE`; closed via `OwnedRegKey`.
+            let open_err = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey_w.as_ptr(),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            };
+            if open_err == ERROR_FILE_NOT_FOUND {
+                return Ok("Start with Windows already disabled".to_string());
+            }
+            if open_err != ERROR_SUCCESS {
+                return Err(format!(
+                    "Failed to open HKCU Run registry key (Win32 error {})",
+                    open_err
+                ));
+            }
+            let _key = OwnedRegKey(hkey);
+
+            // SAFETY: Deleting only CoreAlloc's own Run value.
+            let del_err = unsafe { RegDeleteValueW(hkey, value_name_w.as_ptr()) };
+            if del_err == ERROR_SUCCESS || del_err == ERROR_FILE_NOT_FOUND {
+                Ok("Disabled Start with Windows".to_string())
+            } else {
+                Err(format!(
+                    "RegDeleteValueW('CoreAlloc') failed (Win32 error {})",
+                    del_err
+                ))
+            }
+        }
+    }
+
+    fn is_start_with_windows_enabled(&self) -> bool {
+        let subkey_w = to_wide_null(RUN_SUBKEY);
+        let value_name_w = to_wide_null(RUN_VALUE_NAME);
+
+        let mut hkey: HKEY = ptr::null_mut();
+        // SAFETY: Read-only query on current user's Run key; closed via `OwnedRegKey`.
+        let open_err =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if open_err != ERROR_SUCCESS {
+            return false;
+        }
+        let _key = OwnedRegKey(hkey);
+
+        let mut val_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        // SAFETY: Passing NULL `lpData` queries the value's type and required byte length.
+        let query_err = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name_w.as_ptr(),
+                ptr::null(),
+                &mut val_type,
+                ptr::null_mut(),
+                &mut cb_data,
+            )
+        };
+        query_err == ERROR_SUCCESS && val_type == REG_SZ && cb_data > size_of::<u16>() as u32
+    }
+
     fn restore_all(&mut self) -> Vec<String> {
         let mut summary = Vec::new();
 
@@ -884,48 +1732,78 @@ impl PlatformBackend for Win32Backend {
             ));
         }
 
-        // 2. Restore affinity, priority, EcoQoS, and working-set limits for every touched PID.
-        let mut restored_procs = 0usize;
+        // 2. Restore CPU Sets, affinity, priority, EcoQoS, and working-set limits for every touched PID.
         let saved_entries: Vec<(u32, SavedProcessState)> = self.saved_processes.drain().collect();
-        for (pid, saved) in saved_entries {
-            let (proc_handle, has_quota) = {
-                let raw_full = unsafe { OpenProcess(RESTORE_FULL_ACCESS, FALSE, pid) };
-                if let Some(h) = OwnedHandle::from_raw(raw_full) {
-                    (h, true)
-                } else {
-                    let raw_sched = unsafe { OpenProcess(SCHEDULING_ONLY_ACCESS, FALSE, pid) };
-                    match OwnedHandle::from_raw(raw_sched) {
-                        Some(h) => (h, false),
-                        None => continue, // Process already exited or inaccessible.
-                    }
-                }
-            };
+        let cpu_set_pids: HashSet<u32> = saved_entries
+            .iter()
+            .filter(|(_, s)| s.cpu_set_applied)
+            .map(|(pid, _)| *pid)
+            .collect();
+        let threads_by_pid = Self::snapshot_threads_for_pids(&cpu_set_pids);
 
+        let mut restored_procs = 0usize;
+        let mut cleared_cpu_sets = 0usize;
+
+        for (pid, saved) in saved_entries {
             let mut touched = false;
 
-            if let Some(orig_mask) = saved.original_affinity {
-                if unsafe { SetProcessAffinityMask(proc_handle.raw(), orig_mask) } != 0 {
+            // Always clear CPU Sets first using minimal `PROCESS_SET_LIMITED_INFORMATION` so
+            // low-privilege game processes also have their CPU Sets restored cleanly.
+            if saved.cpu_set_applied {
+                let tids = threads_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                if Self::clear_pid_cpu_sets(pid, tids) {
+                    cleared_cpu_sets += 1;
                     touched = true;
                 }
             }
 
-            if let Some(orig_prio) = saved.original_priority {
-                if unsafe { SetPriorityClass(proc_handle.raw(), orig_prio) } != 0 {
-                    touched = true;
-                }
-            }
+            let needs_sched_restore = saved.affinity_modified
+                || saved.original_priority.is_some()
+                || saved.eco_qos_applied
+                || saved.working_set_modified;
 
-            if saved.eco_qos_applied && Self::set_eco_qos(&proc_handle, false) {
-                touched = true;
-            }
+            if needs_sched_restore {
+                let proc_pair = {
+                    let raw_full = unsafe { OpenProcess(RESTORE_FULL_ACCESS, FALSE, pid) };
+                    if let Some(h) = OwnedHandle::from_raw(raw_full) {
+                        Some((h, true))
+                    } else {
+                        let raw_sched = unsafe { OpenProcess(SCHEDULING_ONLY_ACCESS, FALSE, pid) };
+                        OwnedHandle::from_raw(raw_sched).map(|h| (h, false))
+                    }
+                };
 
-            if saved.working_set_modified && has_quota {
-                // SAFETY: Passing `(usize::MAX, usize::MAX, 0)` clears working-set limits.
-                if unsafe {
-                    SetProcessWorkingSetSizeEx(proc_handle.raw(), usize::MAX, usize::MAX, 0)
-                } != 0
-                {
-                    touched = true;
+                if let Some((proc_handle, has_quota)) = proc_pair {
+                    if saved.affinity_modified {
+                        if let Some(orig_mask) = saved.original_affinity {
+                            if unsafe { SetProcessAffinityMask(proc_handle.raw(), orig_mask) } != 0
+                            {
+                                touched = true;
+                            }
+                        } else if Self::clear_pid_affinity(pid, None) {
+                            touched = true;
+                        }
+                    }
+
+                    if let Some(orig_prio) = saved.original_priority {
+                        if unsafe { SetPriorityClass(proc_handle.raw(), orig_prio) } != 0 {
+                            touched = true;
+                        }
+                    }
+
+                    if saved.eco_qos_applied && Self::set_eco_qos(&proc_handle, false) {
+                        touched = true;
+                    }
+
+                    if saved.working_set_modified && has_quota {
+                        // SAFETY: Passing `(usize::MAX, usize::MAX, 0)` clears working-set limits.
+                        if unsafe {
+                            SetProcessWorkingSetSizeEx(proc_handle.raw(), usize::MAX, usize::MAX, 0)
+                        } != 0
+                        {
+                            touched = true;
+                        }
+                    }
                 }
             }
 
@@ -936,9 +1814,16 @@ impl PlatformBackend for Win32Backend {
 
         self.last_trimmed_at.clear();
 
+        if cleared_cpu_sets > 0 {
+            summary.push(format!(
+                "Cleared Windows CPU Sets on {} process(es)",
+                cleared_cpu_sets
+            ));
+        }
+
         if restored_procs > 0 {
             summary.push(format!(
-                "Restored original priority, CPU affinity, EcoQoS, and working-set limits on {} process(es)",
+                "Restored original CPU Sets, affinity, priority, EcoQoS, and working-set limits on {} process(es)",
                 restored_procs
             ));
         }
@@ -959,7 +1844,7 @@ impl PlatformBackend for Win32Backend {
     }
 
     fn backend_name(&self) -> &'static str {
-        "Windows Win32 (Job Objects + EcoQoS)"
+        "Windows Win32 (CPU Sets + Job Objects + EcoQoS)"
     }
 }
 
@@ -1037,5 +1922,134 @@ mod tests {
             Win32Backend::map_priority_class(PriorityClass::High),
             HIGH_PRIORITY_CLASS
         );
+    }
+
+    #[test]
+    fn builds_hybrid_intel_topology_with_p_e_cores_and_smt() {
+        // 2 P-cores with SMT (4 threads, EfficiencyClass=1) + 2 E-cores (no SMT, EfficiencyClass=0)
+        let raw = vec![
+            RawCpuSetRecord {
+                id: 256,
+                group: 0,
+                logical_processor_index: 0,
+                core_index: 0,
+                last_level_cache_index: 0,
+                efficiency_class: 1,
+            },
+            RawCpuSetRecord {
+                id: 257,
+                group: 0,
+                logical_processor_index: 1,
+                core_index: 0,
+                last_level_cache_index: 0,
+                efficiency_class: 1,
+            },
+            RawCpuSetRecord {
+                id: 258,
+                group: 0,
+                logical_processor_index: 2,
+                core_index: 2,
+                last_level_cache_index: 0,
+                efficiency_class: 1,
+            },
+            RawCpuSetRecord {
+                id: 259,
+                group: 0,
+                logical_processor_index: 3,
+                core_index: 2,
+                last_level_cache_index: 0,
+                efficiency_class: 1,
+            },
+            RawCpuSetRecord {
+                id: 260,
+                group: 0,
+                logical_processor_index: 4,
+                core_index: 4,
+                last_level_cache_index: 0,
+                efficiency_class: 0,
+            },
+            RawCpuSetRecord {
+                id: 261,
+                group: 0,
+                logical_processor_index: 5,
+                core_index: 5,
+                last_level_cache_index: 0,
+                efficiency_class: 0,
+            },
+        ];
+
+        let topo = Win32Backend::build_topology_from_raw_records(&raw, "Intel Core i9".to_string());
+        assert_eq!(topo.logical_count, 6);
+        assert_eq!(topo.physical_count, 4);
+        assert!(topo.has_hybrid_cores);
+        assert!(topo.has_smt);
+        assert_eq!(topo.ccd_count, 1);
+        assert_eq!(topo.p_core_indices(), vec![0, 1, 2, 3]);
+        assert_eq!(topo.e_core_indices(), vec![4, 5]);
+        assert_eq!(topo.no_smt_core_indices(), vec![0, 2, 4, 5]);
+        assert_eq!(topo.cpu_set_ids_for(&[0, 4]), vec![256, 260]);
+    }
+
+    #[test]
+    fn builds_dual_ccd_amd_topology_with_normalized_llc_indices() {
+        // Simulated dual-CCD AMD CPU where firmware reports LLC indices 0 and 8
+        let raw = vec![
+            RawCpuSetRecord {
+                id: 256,
+                group: 0,
+                logical_processor_index: 0,
+                core_index: 0,
+                last_level_cache_index: 0,
+                efficiency_class: 0,
+            },
+            RawCpuSetRecord {
+                id: 257,
+                group: 0,
+                logical_processor_index: 1,
+                core_index: 0,
+                last_level_cache_index: 0,
+                efficiency_class: 0,
+            },
+            RawCpuSetRecord {
+                id: 258,
+                group: 0,
+                logical_processor_index: 2,
+                core_index: 8,
+                last_level_cache_index: 8,
+                efficiency_class: 0,
+            },
+            RawCpuSetRecord {
+                id: 259,
+                group: 0,
+                logical_processor_index: 3,
+                core_index: 8,
+                last_level_cache_index: 8,
+                efficiency_class: 0,
+            },
+        ];
+
+        let topo =
+            Win32Backend::build_topology_from_raw_records(&raw, "AMD Ryzen 9 7950X3D".to_string());
+        assert_eq!(topo.logical_count, 4);
+        assert_eq!(topo.physical_count, 2);
+        assert!(!topo.has_hybrid_cores);
+        assert!(topo.has_smt);
+        assert_eq!(topo.ccd_count, 2);
+        assert_eq!(topo.ccd_core_indices(0), vec![0, 1]);
+        assert_eq!(topo.ccd_core_indices(1), vec![2, 3]);
+    }
+
+    #[test]
+    fn hard_blocks_anti_cheat_services_but_allows_game_name_check() {
+        assert!(is_hard_blocked_anti_cheat_service("vgc.exe"));
+        assert!(is_hard_blocked_anti_cheat_service("vgtray.exe"));
+        assert!(is_hard_blocked_anti_cheat_service("EasyAntiCheat_EOS.exe"));
+        assert!(is_hard_blocked_anti_cheat_service("BEService.exe"));
+        assert!(is_hard_blocked_anti_cheat_service("BEDaisy.sys"));
+        assert!(is_hard_blocked_anti_cheat_service("faceitservice.exe"));
+        assert!(!is_hard_blocked_anti_cheat_service(
+            "VALORANT-Win64-Shipping.exe"
+        ));
+        assert!(!is_hard_blocked_anti_cheat_service("Spotify.exe"));
     }
 }

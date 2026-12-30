@@ -68,7 +68,7 @@ jobs:
         run: cargo test --target x86_64-pc-windows-msvc --verbose
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
@@ -127,16 +127,22 @@ jobs:
           name: "CoreAlloc ${{ github.ref_name }}"
           generate_release_notes: true
           body: |
-            ## CoreAlloc ${{ github.ref_name }} — Anti-Cheat-Safe Windows Game Resource Budgeter
+            ## CoreAlloc ${{ github.ref_name }} — Anti-Cheat-Safe CPU Set Setter, Background Core Manager & Game Resource Budgeter
 
             ### Quick Download (No Coding Required)
             - **`CoreAlloc-Windows-x64.exe`** — Single-file portable Windows x64 executable. Double-click to run (right-click **Run as Administrator** for full Job Object enforcement and High Performance Power Plan switching).
             - **`CoreAlloc-Windows-x64-Portable.zip`** — Portable archive containing `CoreAlloc.exe`, `README.md`, and `LICENSE`.
 
+            ### Highlights in v2.0
+            - **Background & System Tray Mode:** Closing the window silently minimizes CoreAlloc to the Windows System Tray while a dedicated background watchdog thread continues enforcing rules and auto-detecting games with near-0% GUI overhead. Includes right-click tray controls (**Open**, **Engage/Pause Budget**, **Restore All Masks**, **Quit & Restore**), **Start with Windows**, and `--minimized` / `--tray` launch support.
+            - **CPU Set Setter-Style Core Control:** Native Windows **CPU Sets** (`SetProcessDefaultCpuSets` + per-thread `SetThreadSelectedCpuSets`) alongside conflict-free **Hard Affinity** for background apps.
+            - **Real Hardware Topology & Live Heatmap:** Detects Intel Hybrid P/E-Cores, AMD Dual-CCD / Multi-LLC domains, and SMT/Hyper-Threading via `GetSystemCpuSetInformation`, auto-generating masks (**P-Cores Only**, **E-Cores Only**, **CCD 0**, **CCD 1**, **No-SMT**) with an interactive click-and-drag Core Mask editor and live per-core usage heatmap.
+            - **RAM & CPU Resource Budgeting:** Preserves the honest, reversible **Valorant + Spotify + Discord (45% -> 27% / 9% / 9%)** preset with Windows Job Object CPU hard caps, working-set soft caps/trimming, priority classes, EcoQoS, and High Performance Power Plan switching.
+
             ### Anti-Cheat Safety Guarantee
-            - **Zero** memory injection, **zero** DLL hooks, **zero** `PROCESS_VM_READ`/`PROCESS_VM_WRITE`, and **zero** kernel drivers.
-            - Never opens handles to Vanguard (`vgc.exe`, `vgtray.exe`), Valorant (`VALORANT-Win64-Shipping.exe`), EasyAntiCheat, BattlEye, or FACEIT when Anti-Cheat Safe Mode is enabled (on by default).
-            - Automatically restores all CPU caps, core affinities, priorities, EcoQoS states, and power plans when toggled off or closed.
+            - **Zero** memory injection, **zero** DLL hooks, **zero** `PROCESS_VM_READ`/`PROCESS_VM_WRITE`/`PROCESS_ALL_ACCESS`, and **zero** kernel drivers.
+            - Kernel anti-cheat services (`vgc`, `vgtray`, `vgk`, `EasyAntiCheat*`, `BEService`, `BEDaisy`, `faceitservice`) are strictly hard-blocked across all code paths.
+            - Automatically restores all Windows CPU Sets, core affinities, Job Objects, priorities, EcoQoS states, and power plans on exit.
           files: |
             release-assets/CoreAlloc-Windows-x64.exe
             release-assets/CoreAlloc-Windows-x64-Portable.zip

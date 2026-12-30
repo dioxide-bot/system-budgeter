@@ -69,6 +69,38 @@ pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+/// Maps per-core CPU utilization (`0.0..=100.0`) to a heatmap accent:
+/// cool slate (<20%) -> cyan (20–55%) -> amber (55–82%) -> crimson (82–100%).
+pub fn core_usage_color(usage_pct: f32) -> Color32 {
+    let pct = usage_pct.clamp(0.0, 100.0);
+    if pct < 20.0 {
+        lerp_color(SYSTEM_OTHER, ACCENT_CYAN, pct / 20.0 * 0.55)
+    } else if pct < 55.0 {
+        lerp_color(ACCENT_CYAN, ACCENT_TEAL, ((pct - 20.0) / 35.0) * 0.45)
+    } else if pct < 82.0 {
+        lerp_color(ACCENT_CYAN, ACCENT_AMBER, (pct - 55.0) / 27.0)
+    } else {
+        lerp_color(ACCENT_AMBER, ACCENT_GAME, (pct - 82.0) / 18.0)
+    }
+}
+
+/// Returns the accent color associated with a `CoreRestrictionMode`.
+pub fn mode_accent_color(mode: crate::models::CoreRestrictionMode) -> Color32 {
+    match mode {
+        crate::models::CoreRestrictionMode::CpuSet => ACCENT_CYAN,
+        crate::models::CoreRestrictionMode::Affinity => ACCENT_AMBER,
+        crate::models::CoreRestrictionMode::None => TEXT_MUTED,
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8;
+    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8;
+    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
 /// Configures the global dark esports-grade egui theme once on startup.
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
@@ -186,6 +218,7 @@ pub fn callout_frame(accent: Color32) -> egui::Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CoreRestrictionMode;
 
     #[test]
     fn app_accent_colors_match_known_apps() {
@@ -209,5 +242,23 @@ mod tests {
         let tinted = with_alpha(ACCENT_GAME, 42);
         assert_eq!(tinted.a(), 42);
         assert!(tinted.r() > 0 && tinted.r() < ACCENT_GAME.r());
+    }
+
+    #[test]
+    fn core_usage_color_ramps_from_cool_to_hot() {
+        let idle = core_usage_color(0.0);
+        let peak = core_usage_color(100.0);
+        assert_eq!(idle, SYSTEM_OTHER);
+        assert_eq!(peak, ACCENT_GAME);
+    }
+
+    #[test]
+    fn mode_accent_colors_distinguish_modes() {
+        assert_eq!(mode_accent_color(CoreRestrictionMode::CpuSet), ACCENT_CYAN);
+        assert_eq!(
+            mode_accent_color(CoreRestrictionMode::Affinity),
+            ACCENT_AMBER
+        );
+        assert_eq!(mode_accent_color(CoreRestrictionMode::None), TEXT_MUTED);
     }
 }

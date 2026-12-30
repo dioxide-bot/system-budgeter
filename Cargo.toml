@@ -1,8 +1,8 @@
 [package]
 name = "corealloc"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
-description = "Lightweight anti-cheat-safe Windows CPU and RAM budgeter for gaming"
+description = "Lightweight anti-cheat-safe Windows CPU Set Setter, core manager, and RAM/CPU budgeter for gaming"
 license = "MIT"
 readme = "README.md"
 
@@ -35,6 +35,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
 ] }
 
 [profile.release]

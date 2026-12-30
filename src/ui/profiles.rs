@@ -1,11 +1,14 @@
 use eframe::egui::{self, RichText, Rounding, Stroke, Vec2};
 
 use crate::allocator::AllocatorEngine;
-use crate::models::{AppBudgetRule, LogSeverity, PriorityClass, ResourceProfile};
+use crate::models::{
+    AppBudgetRule, CoreRestrictionMode, LogSeverity, PriorityClass, ResourceProfile,
+    MASK_ID_GAME_CORES,
+};
 use crate::ui::theme;
 use crate::ui::widgets;
 
-/// Transient UI state for the Profiles & Activity Log tab.
+/// Transient UI state for the Profiles & Settings tab.
 #[derive(Default)]
 pub struct ProfilesState {
     pub json_buffer: String,
@@ -15,11 +18,15 @@ pub struct ProfilesState {
     pub new_profile_name: String,
 }
 
-/// Renders the Profiles Manager, Budget Editor, JSON Export/Import, and Live Enforcement Log.
-pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut ProfilesState) {
+/// Renders the Profiles Manager, Budget Editor, Background & System Tray Settings,
+/// JSON Export/Import, and Live Enforcement Log.
+///
+/// Returns `true` if the user explicitly clicked **"Quit CoreAlloc & Restore All"**.
+pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut ProfilesState) -> bool {
     let total_ram_bytes = engine.snapshot().total_ram_bytes.max(1);
     let total_ram_mb = total_ram_bytes as f64 / (1024.0 * 1024.0);
     let logical_cores = engine.snapshot().logical_cores.max(2);
+    let mut request_quit = false;
 
     egui::ScrollArea::vertical()
         .id_salt("profiles_scroll")
@@ -49,7 +56,8 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Profile
                 }
             }
 
-            // Two-column split on wide windows: Left = Presets & Profile Editor, Right = Activity Log
+            // Two-column split on wide windows:
+            // Left = Presets & Profile Editor, Right = Background & Tray Settings + Activity Log
             let wide_layout = ui.available_width() >= 860.0;
             if wide_layout {
                 ui.columns(2, |cols| {
@@ -60,13 +68,22 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Profile
                         total_ram_mb,
                         logical_cores,
                     );
+                    if render_background_settings_card(&mut cols[1], engine, state) {
+                        request_quit = true;
+                    }
+                    cols[1].add_space(10.0);
                     render_activity_log(&mut cols[1], engine, state);
                 });
             } else {
                 render_profiles_editor(ui, engine, state, total_ram_mb, logical_cores);
+                if render_background_settings_card(ui, engine, state) {
+                    request_quit = true;
+                }
                 render_activity_log(ui, engine, state);
             }
         });
+
+    request_quit
 }
 
 fn render_profiles_editor(
@@ -211,6 +228,8 @@ fn render_profiles_editor(
                     auto_activate_on_game: true,
                     enable_high_performance_power: true,
                     reserved_game_cores: 0,
+                    game_core_mask_id: Some(MASK_ID_GAME_CORES.to_string()),
+                    game_core_mode: CoreRestrictionMode::CpuSet,
                     background_apps: vec![
                         AppBudgetRule {
                             app_name: "Spotify".to_string(),
@@ -222,6 +241,8 @@ fn render_profiles_editor(
                             efficiency_mode: true,
                             priority_class: PriorityClass::BelowNormal,
                             trim_working_set: true,
+                            core_mask_id: None,
+                            core_mode: CoreRestrictionMode::CpuSet,
                         },
                         AppBudgetRule {
                             app_name: "Discord".to_string(),
@@ -233,6 +254,8 @@ fn render_profiles_editor(
                             efficiency_mode: true,
                             priority_class: PriorityClass::BelowNormal,
                             trim_working_set: true,
+                            core_mask_id: None,
+                            core_mode: CoreRestrictionMode::CpuSet,
                         },
                     ],
                 });
@@ -532,6 +555,160 @@ fn render_profiles_editor(
             });
         }
     });
+}
+
+fn render_background_settings_card(
+    ui: &mut egui::Ui,
+    engine: &mut AllocatorEngine,
+    state: &mut ProfilesState,
+) -> bool {
+    let mut request_quit = false;
+
+    theme::card_frame().show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 9.0;
+
+        widgets::section_header(
+            ui,
+            "Background & System Tray Settings",
+            Some("Silent watchdog & Windows tray integration"),
+        );
+
+        let mut settings = engine.settings().clone();
+        let mut settings_changed = false;
+
+        // Toggle 1: Run in Background (Minimize to System Tray on Close)
+        ui.horizontal(|ui| {
+            if widgets::toggle_switch(ui, &mut settings.minimize_to_tray_on_close).changed() {
+                settings_changed = true;
+            }
+            ui.label(
+                RichText::new("Run in Background (Minimize to System Tray on Close)")
+                    .size(12.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .on_hover_text(
+                "Clicking the window Close (X) button hides CoreAlloc to the Windows System Tray while the background watchdog thread continues monitoring games.",
+            );
+        });
+
+        // Toggle 2: Start Minimized to Tray
+        ui.horizontal(|ui| {
+            if widgets::toggle_switch(ui, &mut settings.start_minimized).changed() {
+                settings_changed = true;
+            }
+            ui.label(
+                RichText::new("Start Minimized to Tray")
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .on_hover_text(
+                "Start CoreAlloc hidden in the System Tray (equivalent to launching with --minimized). Click the tray icon anytime to open.",
+            );
+        });
+
+        // Toggle 3: Start with Windows (Auto-Launch in Background)
+        ui.horizontal(|ui| {
+            if widgets::toggle_switch(ui, &mut settings.start_with_windows).changed() {
+                settings_changed = true;
+            }
+            ui.label(
+                RichText::new("Start with Windows (Auto-Launch in Background)")
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .on_hover_text(
+                "Registers CoreAlloc under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run with --minimized so it launches silently at Windows sign-in.",
+            );
+        });
+
+        // Toggle 4: Restore / Clear Masks on Exit
+        ui.horizontal(|ui| {
+            if widgets::toggle_switch(ui, &mut settings.clear_masks_on_exit).changed() {
+                settings_changed = true;
+            }
+            ui.label(
+                RichText::new("Restore / Clear Masks on Exit")
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .on_hover_text(
+                "Automatically release all Job Objects and restore CPU Sets, affinities, priorities, EcoQoS, and power plan when quitting CoreAlloc.",
+            );
+        });
+
+        // Toggle 5: Apply CPU Set Hint to Target Game
+        ui.horizontal(|ui| {
+            if widgets::toggle_switch(ui, &mut settings.allow_cpu_set_on_games).changed() {
+                settings_changed = true;
+            }
+            ui.label(
+                RichText::new("Apply CPU Set Hint to Target Game")
+                    .size(12.5)
+                    .strong()
+                    .color(if settings.allow_cpu_set_on_games {
+                        theme::ACCENT_CYAN
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+            )
+            .on_hover_text(
+                "Uses low-privilege Windows CPU Sets (SetProcessDefaultCpuSets / SetThreadSelectedCpuSets) with zero memory injection.\nIf Riot Vanguard or another kernel anti-cheat restricts the game handle, CoreAlloc silently skips it and gracefully falls back to isolating background apps.",
+            );
+        });
+
+        if settings_changed {
+            match engine.update_settings(settings) {
+                Ok(()) => {
+                    let _ = engine.save_all();
+                    state.feedback_banner = Some((
+                        "Updated and saved Background & System Tray settings.".to_string(),
+                        true,
+                    ));
+                }
+                Err(err) => {
+                    state.feedback_banner = Some((format!("Settings update error: {}", err), false));
+                }
+            }
+        }
+
+        ui.add(egui::Separator::default().spacing(4.0));
+
+        // Explicit Exit button for users who want to fully quit instead of minimizing to tray
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Want to shut down the background watchdog completely?")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let quit_btn = egui::Button::new(
+                    RichText::new("Quit CoreAlloc & Restore All")
+                        .size(12.0)
+                        .strong()
+                        .color(theme::STATUS_DANGER),
+                )
+                .fill(theme::with_alpha(theme::STATUS_DANGER, 24))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    theme::with_alpha(theme::STATUS_DANGER, 130),
+                ))
+                .rounding(Rounding::same(5.0));
+
+                if ui
+                    .add(quit_btn)
+                    .on_hover_text(
+                        "Restores all modified processes, clears CPU Sets/affinities, removes the system tray icon, and fully exits CoreAlloc.",
+                    )
+                    .clicked()
+                {
+                    request_quit = true;
+                }
+            });
+        });
+    });
+
+    request_quit
 }
 
 fn render_activity_log(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut ProfilesState) {

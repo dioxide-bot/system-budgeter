@@ -1,188 +1,332 @@
+pub mod cores;
 pub mod dashboard;
 pub mod profiles;
 pub mod theme;
 pub mod widgets;
 
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{self, RichText, Rounding, Stroke, Vec2};
 
 use crate::allocator::AllocatorEngine;
+use crate::platform::tray::TrayHandle;
+use crate::platform::{TrayCommand, TrayStatusUpdate};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveTab {
     Dashboard,
-    ProfilesAndLog,
+    CpuCores,
+    ProfilesAndSettings,
 }
 
 /// Main native desktop application implementing `eframe::App`.
 pub struct CoreAllocApp {
     engine: Arc<Mutex<AllocatorEngine>>,
+    tray_rx: Receiver<TrayCommand>,
+    tray_handle: TrayHandle,
     active_tab: ActiveTab,
     dashboard_state: dashboard::DashboardState,
+    cores_state: cores::CoresState,
     profiles_state: profiles::ProfilesState,
-    last_tick: Instant,
-    tick_interval: Duration,
+    start_minimized: bool,
+    did_initial_hide: bool,
+    is_hidden_to_tray: bool,
+    force_quit: bool,
     restored_on_exit: bool,
+    last_tray_status: Option<TrayStatusUpdate>,
 }
 
 impl CoreAllocApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, engine: Arc<Mutex<AllocatorEngine>>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        engine: Arc<Mutex<AllocatorEngine>>,
+        tray_rx: Receiver<TrayCommand>,
+        tray_handle: TrayHandle,
+        start_minimized: bool,
+    ) -> Self {
         theme::apply_theme(&cc.egui_ctx);
+        tray_handle.set_egui_context(cc.egui_ctx.clone());
+
+        let initial_status = engine.lock().ok().map(|e| e.tray_status());
+        if let Some(ref status) = initial_status {
+            tray_handle.update_status(status.clone());
+        }
+
         Self {
             engine,
+            tray_rx,
+            tray_handle,
             active_tab: ActiveTab::Dashboard,
             dashboard_state: dashboard::DashboardState::default(),
+            cores_state: cores::CoresState::default(),
             profiles_state: profiles::ProfilesState::default(),
-            last_tick: Instant::now(),
-            tick_interval: Duration::from_millis(1000),
+            start_minimized,
+            did_initial_hide: false,
+            is_hidden_to_tray: start_minimized,
+            force_quit: false,
             restored_on_exit: false,
+            last_tray_status: initial_status,
         }
+    }
+
+    fn sync_tray_status(&mut self, status: TrayStatusUpdate) {
+        if self.last_tray_status.as_ref() != Some(&status) {
+            self.tray_handle.update_status(status.clone());
+            self.last_tray_status = Some(status);
+        }
+    }
+
+    fn perform_full_quit(&mut self, ctx: &egui::Context) {
+        self.force_quit = true;
+        self.is_hidden_to_tray = false;
+        if !self.restored_on_exit {
+            if let Ok(mut engine) = self.engine.lock() {
+                engine.shutdown_restore();
+            }
+            self.restored_on_exit = true;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.is_hidden_to_tray = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 }
 
 impl eframe::App for CoreAllocApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Low idle CPU overhead: tick telemetry & watchdog once per second
-        let now = Instant::now();
-        if now.duration_since(self.last_tick) >= self.tick_interval {
-            if let Ok(mut engine) = self.engine.lock() {
-                engine.tick();
-            }
-            self.last_tick = now;
+        // 1. Honor --minimized / start_minimized on the first rendered frame
+        if self.start_minimized && !self.did_initial_hide {
+            self.did_initial_hide = true;
+            self.hide_to_tray(ctx);
         }
-        ctx.request_repaint_after(self.tick_interval);
 
-        let Ok(mut engine) = self.engine.lock() else {
+        // 2. Poll incoming commands from the native System Tray thread
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    self.is_hidden_to_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::ToggleEnforcement => {
+                    let status = self.engine.lock().ok().map(|mut engine| {
+                        engine.toggle_enforcement();
+                        engine.tray_status()
+                    });
+                    if let Some(status) = status {
+                        self.sync_tray_status(status);
+                    }
+                }
+                TrayCommand::RestoreAll => {
+                    let status = self.engine.lock().ok().map(|mut engine| {
+                        engine.restore_now();
+                        engine.tray_status()
+                    });
+                    if let Some(status) = status {
+                        self.sync_tray_status(status);
+                    }
+                }
+                TrayCommand::Quit => {
+                    self.perform_full_quit(ctx);
+                    return;
+                }
+            }
+        }
+
+        // 3. Intercept window close (X button): hide silently to System Tray when configured
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
+            let minimize_to_tray = self
+                .engine
+                .lock()
+                .map(|e| e.settings().minimize_to_tray_on_close)
+                .unwrap_or(true);
+            if minimize_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            }
+        }
+
+        // 4. Near-zero GUI CPU overhead while tucked in the System Tray
+        //    (Background watchdog thread continues ticking; TrayHandle wakes egui immediately on click.)
+        if self.is_hidden_to_tray {
+            ctx.request_repaint_after(Duration::from_secs(2));
             return;
-        };
+        }
 
-        // Top Status Bar
-        egui::TopBottomPanel::top("corealloc_top_bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                render_top_status_bar(ui, &mut engine);
-            });
+        // Visible refresh cadence: read latest snapshots from background watchdog thread at ~1 Hz
+        ctx.request_repaint_after(Duration::from_millis(1000));
 
-        // Sleek Navigation Sub-Bar
-        egui::TopBottomPanel::top("corealloc_nav_bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(theme::BG_BASE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
-            )
-            .show(ctx, |ui| {
-                let log_count = engine.logs().len();
-                let backend_name = engine.backend_name();
-                let is_demo = engine.snapshot().is_demo_mode;
+        let mut request_hide_to_tray = false;
+        let mut request_full_quit = false;
+        let latest_tray_status: Option<TrayStatusUpdate>;
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+        {
+            let Ok(mut engine) = self.engine.lock() else {
+                return;
+            };
 
-                    nav_tab_button(
-                        ui,
-                        "Live Dashboard",
-                        self.active_tab == ActiveTab::Dashboard,
-                        || self.active_tab = ActiveTab::Dashboard,
-                    );
-                    nav_tab_button(
-                        ui,
-                        &format!("Profiles & Activity Log ({})", log_count),
-                        self.active_tab == ActiveTab::ProfilesAndLog,
-                        || self.active_tab = ActiveTab::ProfilesAndLog,
-                    );
+            // Top Status Bar
+            egui::TopBottomPanel::top("corealloc_top_bar")
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+                )
+                .show(ctx, |ui| {
+                    if render_top_status_bar(ui, &mut engine) {
+                        request_hide_to_tray = true;
+                    }
+                });
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("Backend: {}", backend_name))
-                                .monospace()
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
+            // Sleek 3-Tab Navigation Sub-Bar
+            egui::TopBottomPanel::top("corealloc_nav_bar")
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme::BG_BASE)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    let log_count = engine.logs().len();
+                    let mask_count = engine.core_masks().len();
+                    let backend_name = engine.backend_name();
+                    let is_demo = engine.snapshot().is_demo_mode;
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        nav_tab_button(
+                            ui,
+                            "Dashboard",
+                            self.active_tab == ActiveTab::Dashboard,
+                            || self.active_tab = ActiveTab::Dashboard,
                         );
-                        if is_demo {
-                            widgets::status_pill(
-                                ui,
-                                "DEMO SIMULATOR",
-                                theme::ACCENT_VIOLET,
-                                Some("Running with simulated Valorant, Spotify, Discord, and Chrome telemetry (--demo)."),
+                        nav_tab_button(
+                            ui,
+                            &format!("CPU Cores & Masks ({})", mask_count),
+                            self.active_tab == ActiveTab::CpuCores,
+                            || self.active_tab = ActiveTab::CpuCores,
+                        );
+                        nav_tab_button(
+                            ui,
+                            &format!("Profiles & Settings ({})", log_count),
+                            self.active_tab == ActiveTab::ProfilesAndSettings,
+                            || self.active_tab = ActiveTab::ProfilesAndSettings,
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("Backend: {}", backend_name))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
                             );
-                        }
+                            if is_demo {
+                                widgets::status_pill(
+                                    ui,
+                                    "DEMO SIMULATOR",
+                                    theme::ACCENT_VIOLET,
+                                    Some("Running with simulated Valorant, Spotify, Discord, and Chrome telemetry (--demo)."),
+                                );
+                            }
+                        });
                     });
                 });
-            });
 
-        // Bottom Safety Footer
-        egui::TopBottomPanel::bottom("corealloc_footer")
-            .frame(
-                egui::Frame::none()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
-            )
-            .show(ctx, |ui| {
-                let snap = engine.snapshot().clone();
-                let enforced = engine.is_enforcement_enabled();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  |  RAM {:.1}/{:.1} GB ({:.0}%)  |  CPU {:.1}%  |  1 Hz low-overhead polling",
-                            snap.os_name,
-                            snap.used_ram_gb(),
-                            snap.total_ram_gb(),
-                            snap.used_ram_pct(),
-                            snap.total_cpu_pct
-                        ))
-                        .size(11.0)
-                        .color(theme::TEXT_MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if enforced {
-                            if ui
-                                .small_button(
-                                    RichText::new("Emergency Restore All")
-                                        .color(theme::ACCENT_AMBER)
-                                        .strong(),
-                                )
-                                .on_hover_text(
-                                    "Immediately release all Job Objects, restore original affinities, priorities, EcoQoS, and power plan.",
-                                )
-                                .clicked()
-                            {
-                                engine.restore_now();
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("All system defaults intact  |  Safe restore guaranteed on exit")
+            // Bottom Safety Footer
+            egui::TopBottomPanel::bottom("corealloc_footer")
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    let snap = engine.snapshot().clone();
+                    let enforced = engine.is_enforcement_enabled();
+                    let tray_on_close = engine.settings().minimize_to_tray_on_close;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  |  RAM {:.1}/{:.1} GB ({:.0}%)  |  CPU {:.1}%  |  Background Watchdog{}",
+                                snap.os_name,
+                                snap.used_ram_gb(),
+                                snap.total_ram_gb(),
+                                snap.used_ram_pct(),
+                                snap.total_cpu_pct,
+                                if tray_on_close { " (Tray Active)" } else { "" }
+                            ))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if enforced {
+                                if ui
+                                    .small_button(
+                                        RichText::new("Emergency Restore All")
+                                            .color(theme::ACCENT_AMBER)
+                                            .strong(),
+                                    )
+                                    .on_hover_text(
+                                        "Immediately release all Job Objects, restore original CPU Sets, affinities, priorities, EcoQoS, and power plan.",
+                                    )
+                                    .clicked()
+                                {
+                                    engine.restore_now();
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(
+                                        "All system defaults intact  |  Safe restore guaranteed on exit",
+                                    )
                                     .size(11.0)
                                     .color(theme::STATUS_OK),
-                            );
-                        }
+                                );
+                            }
+                        });
                     });
                 });
-            });
 
-        // Main Central Panel
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(theme::BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(14.0, 12.0)),
-            )
-            .show(ctx, |ui| match self.active_tab {
-                ActiveTab::Dashboard => {
-                    dashboard::show(ui, &mut engine, &mut self.dashboard_state);
-                }
-                ActiveTab::ProfilesAndLog => {
-                    profiles::show(ui, &mut engine, &mut self.profiles_state);
-                }
-            });
+            // Main Central Panel
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme::BG_BASE)
+                        .inner_margin(egui::Margin::symmetric(14.0, 12.0)),
+                )
+                .show(ctx, |ui| match self.active_tab {
+                    ActiveTab::Dashboard => {
+                        dashboard::show(ui, &mut engine, &mut self.dashboard_state);
+                    }
+                    ActiveTab::CpuCores => {
+                        cores::show(ui, &mut engine, &mut self.cores_state);
+                    }
+                    ActiveTab::ProfilesAndSettings => {
+                        if profiles::show(ui, &mut engine, &mut self.profiles_state) {
+                            request_full_quit = true;
+                        }
+                    }
+                });
+
+            latest_tray_status = Some(engine.tray_status());
+        }
+
+        if let Some(status) = latest_tray_status {
+            self.sync_tray_status(status);
+        }
+
+        if request_full_quit {
+            self.perform_full_quit(ctx);
+        } else if request_hide_to_tray {
+            self.hide_to_tray(ctx);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -195,7 +339,9 @@ impl eframe::App for CoreAllocApp {
     }
 }
 
-fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
+/// Renders the top status bar and returns `true` if the user clicked **"Hide to Tray"**.
+fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) -> bool {
+    let mut hide_clicked = false;
     let is_elevated = engine.snapshot().is_elevated;
     let enforced = engine.is_enforcement_enabled();
     let anti_cheat_safe = engine.active_profile().anti_cheat_safe_mode;
@@ -215,6 +361,13 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
                     .strong()
                     .color(theme::TEXT_PRIMARY),
             );
+            ui.label(
+                RichText::new("v2")
+                    .monospace()
+                    .size(11.0)
+                    .strong()
+                    .color(theme::ACCENT_CYAN),
+            );
         });
 
         // Active Profile Selector Dropdown
@@ -227,7 +380,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
 
         egui::ComboBox::from_id_salt("top_bar_profile_selector")
             .selected_text(RichText::new(current_name).strong())
-            .width(210.0)
+            .width(205.0)
             .show_ui(ui, |ui| {
                 for (idx, name) in profile_names.iter().enumerate() {
                     ui.selectable_value(&mut selected_idx, idx, name);
@@ -244,7 +397,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
                 "SHIELD: Anti-Cheat Safe",
                 theme::STATUS_OK,
                 Some(
-                    "Vanguard / EAC / BattlEye Safe Mode ACTIVE.\nZero DLL/memory injection, zero PROCESS_VM_READ/WRITE.\nNever touches Valorant or kernel anti-cheat processes.",
+                    "Vanguard / EAC / BattlEye Safe Mode ACTIVE.\nZero DLL/memory injection, zero PROCESS_VM_READ/WRITE.\nKernel anti-cheat services are strictly hard-blocked; optional game CPU Sets use low-privilege hints only.",
                 ),
             );
         } else {
@@ -253,7 +406,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
                 "Custom Game Boost Mode",
                 theme::ACCENT_AMBER,
                 Some(
-                    "Anti-Cheat Safe Mode is OFF for unprotected games. Vanguard/EAC/BattlEye processes are still strictly skipped.",
+                    "Anti-Cheat Safe Mode is OFF for unprotected games. Vanguard/EAC/BattlEye services remain strictly blocked.",
                 ),
             );
         }
@@ -264,7 +417,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
                 ui,
                 "ADMIN",
                 theme::ACCENT_CYAN,
-                Some("Running with Administrator privileges — full Job Object, Power Plan, and priority enforcement available."),
+                Some("Running with Administrator privileges — full CPU Sets, Job Object, Power Plan, and priority enforcement available."),
             );
         } else {
             widgets::status_pill(
@@ -275,8 +428,28 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
             );
         }
 
-        // Right-aligned Primary Action Cluster: Auto-Watchdog + ENGAGE BUDGET / RESTORE DEFAULTS
+        // Right-aligned Primary Action Cluster: Hide to Tray + ENGAGE BUDGET / RESTORE DEFAULTS + Auto-Watchdog
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Subtle Hide to Tray icon button
+            let tray_btn = egui::Button::new(
+                RichText::new("_ Tray")
+                    .size(11.5)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .fill(theme::BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .rounding(Rounding::same(5.0))
+            .min_size(Vec2::new(62.0, 28.0));
+            if ui
+                .add(tray_btn)
+                .on_hover_text(
+                    "Hide CoreAlloc to the System Tray — background watchdog stays active with near-0% GUI CPU overhead.",
+                )
+                .clicked()
+            {
+                hide_clicked = true;
+            }
+
             let (cta_text, cta_fill, cta_text_color, cta_stroke) = if enforced {
                 (
                     "RESTORE DEFAULTS",
@@ -302,7 +475,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
             .fill(cta_fill)
             .stroke(cta_stroke)
             .rounding(Rounding::same(6.0))
-            .min_size(Vec2::new(152.0, 30.0));
+            .min_size(Vec2::new(150.0, 30.0));
 
             if ui.add(cta_btn).clicked() {
                 engine.toggle_enforcement();
@@ -316,10 +489,12 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) {
                     .color(theme::TEXT_SECONDARY),
             )
             .on_hover_text(
-                "Automatically engage budget when the target game starts, and cleanly restore defaults when the game closes.",
+                "Automatically engage budget & core masks when the target game starts, and cleanly restore defaults when the game closes.",
             );
         });
     });
+
+    hide_clicked
 }
 
 fn nav_tab_button(ui: &mut egui::Ui, label: &str, selected: bool, on_click: impl FnOnce()) {
@@ -348,19 +523,33 @@ fn nav_tab_button(ui: &mut egui::Ui, label: &str, selected: bool, on_click: impl
     }
 }
 
-/// Launches the native `eframe` desktop GUI window for CoreAlloc.
-pub fn run_app(engine: Arc<Mutex<AllocatorEngine>>) -> eframe::Result<()> {
+/// Launches the native `eframe` desktop GUI window for CoreAlloc with System Tray integration.
+pub fn run_app(
+    engine: Arc<Mutex<AllocatorEngine>>,
+    tray_rx: Receiver<TrayCommand>,
+    tray_handle: TrayHandle,
+    start_minimized: bool,
+) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("CoreAlloc — Game CPU & RAM Resource Budgeter")
-            .with_inner_size([1180.0, 800.0])
-            .with_min_inner_size([920.0, 620.0]),
+            .with_title("CoreAlloc — CPU Set & Resource Budgeter")
+            .with_inner_size([1200.0, 820.0])
+            .with_min_inner_size([920.0, 620.0])
+            .with_visible(!start_minimized),
         ..Default::default()
     };
 
     eframe::run_native(
         "CoreAlloc",
         native_options,
-        Box::new(move |cc| Ok(Box::new(CoreAllocApp::new(cc, engine)))),
+        Box::new(move |cc| {
+            Ok(Box::new(CoreAllocApp::new(
+                cc,
+                engine,
+                tray_rx,
+                tray_handle,
+                start_minimized,
+            )))
+        }),
     )
 }

@@ -4,7 +4,8 @@ use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 
 use crate::allocator::AllocatorEngine;
 use crate::models::{
-    normalize_exe_name, AppBudgetRule, AppRuntimeStatus, AppStatusKind, PriorityClass,
+    normalize_exe_name, AppBudgetRule, AppRuntimeStatus, AppStatusKind, CoreMask,
+    CoreRestrictionMode, PriorityClass,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{self, BarMarker, BarSegment};
@@ -424,14 +425,21 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     render_add_app_picker(ui, engine, &snapshot, state);
                 }
 
-                // Target Game Card (Protected / Headroom Target)
-                render_target_game_card(
+                // Target Game Card (Protected / Headroom Target + CPU Set Core Mask Assignment)
+                let core_masks: Vec<CoreMask> = engine.core_masks().to_vec();
+                let allow_game_cpuset = engine.settings().allow_cpu_set_on_games;
+                let game_mask_update = render_target_game_card(
                     ui,
                     &profile_snapshot,
                     game_status,
                     total_ram_mb,
                     &core_partition,
+                    &core_masks,
+                    allow_game_cpuset,
                 );
+                if let Some((new_mask_id, new_mode)) = game_mask_update {
+                    engine.assign_game_core_mask(new_mask_id, new_mode);
+                }
 
                 // Background App Rule Cards
                 let mut remove_index: Option<usize> = None;
@@ -465,6 +473,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                             runtime,
                             total_ram_mb,
                             accent,
+                            &core_masks,
                         );
                         if changed {
                             any_rule_changed = true;
@@ -542,7 +551,9 @@ fn render_target_game_card(
     game_status: Option<&AppRuntimeStatus>,
     total_ram_mb: f64,
     core_partition: &crate::models::CorePartition,
-) {
+    core_masks: &[CoreMask],
+    allow_game_cpuset: bool,
+) -> Option<(Option<String>, CoreRestrictionMode)> {
     let target_ram_mb = total_ram_mb * (profile.game_ram_target_pct as f64 / 100.0);
     let live_ram_mb = game_status.map(|s| s.current_ram_mb).unwrap_or(0.0);
     let live_ram_pct = game_status.map(|s| s.current_ram_pct).unwrap_or(0.0);
@@ -554,12 +565,21 @@ fn render_target_game_card(
         .to_ascii_lowercase()
         .contains("valorant");
 
+    let mut chosen_mask = profile.game_core_mask_id.clone();
+    let mut chosen_mode = profile.game_core_mode;
+    let mut mask_updated = false;
+
     let frame_resp = egui::Frame::none()
         .fill(theme::with_alpha(theme::ACCENT_GAME, 16))
-        .stroke(Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT_GAME, 95)))
+        .stroke(Stroke::new(
+            1.0_f32,
+            theme::with_alpha(theme::ACCENT_GAME, 95),
+        ))
         .rounding(Rounding::same(6.0))
         .inner_margin(egui::Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let game_title = if profile.target_game_display_name.trim().is_empty() {
@@ -581,6 +601,12 @@ fn render_target_game_card(
                 );
                 widgets::app_status_badge(ui, status_kind, notes, is_vanguard);
 
+                let applied_label = game_status.and_then(|s| s.applied_core_mask_label.as_deref());
+                let applied_mode = game_status
+                    .map(|s| s.applied_core_mode)
+                    .unwrap_or(profile.game_core_mode);
+                widgets::core_mode_badge(ui, applied_mode, applied_label);
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
@@ -598,6 +624,95 @@ fn render_target_game_card(
                     );
                 });
             });
+
+            // Second row: Core Mask assignment dropdown + CPU Set / Affinity mode selector
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
+                ui.label(
+                    RichText::new("Game Core Mask:")
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+
+                let current_mask_name = chosen_mask
+                    .as_deref()
+                    .and_then(|id| core_masks.iter().find(|m| m.id == id).map(|m| m.name.as_str()))
+                    .unwrap_or("None (OS Default)");
+
+                egui::ComboBox::from_id_salt("dashboard_target_game_core_mask")
+                    .selected_text(RichText::new(current_mask_name).size(12.0))
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(&mut chosen_mask, None, "None (OS Default)")
+                            .changed()
+                        {
+                            mask_updated = true;
+                        }
+                        for mask in core_masks {
+                            if ui
+                                .selectable_value(
+                                    &mut chosen_mask,
+                                    Some(mask.id.clone()),
+                                    format!("{} ({}c)", mask.name, mask.core_indices.len()),
+                                )
+                                .changed()
+                            {
+                                mask_updated = true;
+                            }
+                        }
+                    });
+
+                ui.label(
+                    RichText::new("Mode:")
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                egui::ComboBox::from_id_salt("dashboard_target_game_core_mode")
+                    .selected_text(RichText::new(chosen_mode.label()).size(12.0))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut chosen_mode,
+                                CoreRestrictionMode::CpuSet,
+                                "CPU Set (Safe)",
+                            )
+                            .changed()
+                        {
+                            mask_updated = true;
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut chosen_mode,
+                                CoreRestrictionMode::None,
+                                "Unrestricted",
+                            )
+                            .changed()
+                        {
+                            mask_updated = true;
+                        }
+                        if !profile.anti_cheat_safe_mode
+                            && ui
+                                .selectable_value(
+                                    &mut chosen_mode,
+                                    CoreRestrictionMode::Affinity,
+                                    "Hard Affinity",
+                                )
+                                .changed()
+                        {
+                            mask_updated = true;
+                        }
+                    });
+
+                if !allow_game_cpuset {
+                    ui.label(
+                        RichText::new("(Game CPU Set hints off in Settings — background isolation only)")
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
         });
 
     let rect = frame_resp.response.rect;
@@ -609,6 +724,15 @@ fn render_target_game_card(
         Rounding::same(2.0),
         theme::ACCENT_GAME,
     );
+
+    if mask_updated {
+        if chosen_mask.is_some() && chosen_mode == CoreRestrictionMode::None {
+            chosen_mode = CoreRestrictionMode::CpuSet;
+        }
+        Some((chosen_mask, chosen_mode))
+    } else {
+        None
+    }
 }
 
 fn render_background_app_card(
@@ -618,6 +742,7 @@ fn render_background_app_card(
     runtime: Option<&AppRuntimeStatus>,
     total_ram_mb: f64,
     accent: Color32,
+    core_masks: &[CoreMask],
 ) -> (bool, bool) {
     let mut changed = false;
     let mut remove_clicked = false;
@@ -633,7 +758,7 @@ fn render_background_app_card(
     let frame_resp = theme::inner_card_frame().show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
 
-        // Top row: enable toggle, app title, exe, PIDs, live telemetry, status badge, remove button
+        // Top row: enable toggle, app title, exe, PIDs, status & core-mode badge, live telemetry, remove button
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
@@ -670,6 +795,24 @@ fn render_background_app_card(
 
             widgets::app_status_badge(ui, status_kind, notes, false);
 
+            let badge_label = runtime
+                .and_then(|s| s.applied_core_mask_label.as_deref())
+                .or_else(|| {
+                    rule.core_mask_id.as_deref().and_then(|id| {
+                        core_masks
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map(|m| m.name.as_str())
+                    })
+                })
+                .or(if rule.pin_to_background_cores {
+                    Some("BG Pool")
+                } else {
+                    None
+                });
+            let badge_mode = runtime.map(|s| s.applied_core_mode).unwrap_or(rule.core_mode);
+            widgets::core_mode_badge(ui, badge_mode, badge_label);
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let del_btn = egui::Button::new(
                     RichText::new("Remove")
@@ -677,7 +820,10 @@ fn render_background_app_card(
                         .color(theme::STATUS_DANGER),
                 )
                 .fill(theme::with_alpha(theme::STATUS_DANGER, 18))
-                .stroke(Stroke::new(1.0_f32, theme::with_alpha(theme::STATUS_DANGER, 90)))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    theme::with_alpha(theme::STATUS_DANGER, 90),
+                ))
                 .rounding(Rounding::same(4.0));
                 if ui.add(del_btn).clicked() {
                     remove_clicked = true;
@@ -701,7 +847,7 @@ fn render_background_app_card(
             });
         });
 
-        // Controls row: RAM Budget % slider (with live MB), CPU Hard Cap % slider, Priority dropdown, toggles
+        // Controls row: RAM Budget % slider (with live MB), CPU Hard Cap % slider, Priority dropdown
         ui.add_enabled_ui(rule.enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
@@ -784,9 +930,78 @@ fn render_background_app_card(
                 });
             });
 
-            // Toggle switches row: EcoQoS, Core Pin, Trim Working Set
+            // Core Mask dropdown + Mode selector + EcoQoS / Core Pin / Trim Working Set toggles
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(16.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 5.0);
+
+                // Core Mask dropdown
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new("Core Mask:")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    let mask_label = rule
+                        .core_mask_id
+                        .as_deref()
+                        .and_then(|id| {
+                            core_masks
+                                .iter()
+                                .find(|m| m.id == id)
+                                .map(|m| m.name.as_str())
+                        })
+                        .unwrap_or("Auto (BG Pool)");
+                    egui::ComboBox::from_id_salt(format!("app_mask_combo_{}_{}", idx, rule.app_name))
+                        .selected_text(RichText::new(mask_label).size(11.5))
+                        .width(145.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut rule.core_mask_id, None, "Auto (BG Pool)")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            for mask in core_masks {
+                                if ui
+                                    .selectable_value(
+                                        &mut rule.core_mask_id,
+                                        Some(mask.id.clone()),
+                                        format!("{} ({}c)", mask.name, mask.core_indices.len()),
+                                    )
+                                    .changed()
+                                {
+                                    if rule.core_mode == CoreRestrictionMode::None {
+                                        rule.core_mode = CoreRestrictionMode::CpuSet;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
+                // CPU Set / Affinity Mode dropdown
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new("Mode:")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    egui::ComboBox::from_id_salt(format!("app_mode_combo_{}_{}", idx, rule.app_name))
+                        .selected_text(RichText::new(rule.core_mode.label()).size(11.5))
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            for &mode in CoreRestrictionMode::all() {
+                                if ui
+                                    .selectable_value(&mut rule.core_mode, mode, mode.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -798,14 +1013,18 @@ fn render_background_app_card(
                     {
                         changed = true;
                     }
-                    ui.label(RichText::new("EcoQoS").size(12.0).color(theme::TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new("EcoQoS")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
                 });
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if widgets::toggle_switch(ui, &mut rule.pin_to_background_cores)
                         .on_hover_text(
-                            "Pin process CPU affinity to reserved background tail cores so primary game cores remain clear",
+                            "Pin process to reserved background tail cores when Core Mask is set to Auto",
                         )
                         .changed()
                     {
@@ -949,6 +1168,8 @@ fn render_add_app_picker(
                         efficiency_mode: true,
                         priority_class: PriorityClass::BelowNormal,
                         trim_working_set: true,
+                        core_mask_id: None,
+                        core_mode: CoreRestrictionMode::CpuSet,
                     });
                 state.custom_app_name.clear();
                 state.custom_exe_name.clear();
@@ -1076,6 +1297,8 @@ fn render_add_app_picker(
                                     efficiency_mode: true,
                                     priority_class: PriorityClass::BelowNormal,
                                     trim_working_set: true,
+                                    core_mask_id: None,
+                                    core_mode: CoreRestrictionMode::CpuSet,
                                 });
                             }
                         });

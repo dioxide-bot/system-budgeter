@@ -4,24 +4,43 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::models::ResourceProfile;
+use crate::models::{AppSettings, CoreMask, ResourceProfile};
 
 const PROFILES_FILENAME: &str = "profiles.json";
+pub const CURRENT_STORE_VERSION: u32 = 2;
 
-/// On-disk JSON wrapper for persisted CoreAlloc profiles and preferences.
+fn default_store_version() -> u32 {
+    1
+}
+
+/// On-disk JSON wrapper for persisted CoreAlloc profiles, custom core masks, and settings.
+///
+/// Fully backward-compatible with v1.0.0 `profiles.json` files (missing `core_masks` and
+/// `settings` fields automatically fall back to clean defaults).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ProfileStore {
+    #[serde(default = "default_store_version")]
     pub version: u32,
+    #[serde(default)]
     pub active_profile_index: usize,
+    #[serde(default)]
     pub profiles: Vec<ResourceProfile>,
+    /// User-defined custom CPU Core Masks (built-in topology masks are generated dynamically).
+    #[serde(default)]
+    pub core_masks: Vec<CoreMask>,
+    /// Application background tray, startup, and enforcement settings.
+    #[serde(default)]
+    pub settings: AppSettings,
 }
 
 impl Default for ProfileStore {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: CURRENT_STORE_VERSION,
             active_profile_index: 0,
             profiles: ResourceProfile::builtin_presets(),
+            core_masks: Vec::new(),
+            settings: AppSettings::default(),
         }
     }
 }
@@ -40,7 +59,8 @@ pub fn load_default_store() -> ProfileStore {
     }
 }
 
-/// Saves profiles to the default config directory, creating parent directories if needed.
+/// Saves profiles, custom core masks, and settings to the default config directory,
+/// creating parent directories if needed.
 pub fn save_default_store(store: &ProfileStore) -> Result<PathBuf, String> {
     let path = default_profiles_path()
         .ok_or_else(|| "Unable to resolve OS config directory for CoreAlloc".to_string())?;
@@ -52,14 +72,24 @@ pub fn save_default_store(store: &ProfileStore) -> Result<PathBuf, String> {
 pub fn load_store_from_path(path: &Path) -> Result<ProfileStore, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-    let mut store: ProfileStore = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid profile JSON in {}: {}", path.display(), e))?;
+    load_store_from_str(&raw)
+        .map_err(|e| format!("Invalid profile JSON in {}: {}", path.display(), e))
+}
+
+/// Parses and validates a `ProfileStore` directly from a JSON string (supports v1.0.0 and v2.0.0 schemas).
+pub fn load_store_from_str(raw: &str) -> Result<ProfileStore, String> {
+    let mut store: ProfileStore =
+        serde_json::from_str(raw).map_err(|e| format!("JSON parse error: {}", e))?;
     if store.profiles.is_empty() {
         store.profiles = ResourceProfile::builtin_presets();
     }
     if store.active_profile_index >= store.profiles.len() {
         store.active_profile_index = 0;
     }
+    store
+        .core_masks
+        .retain(|m| !m.is_builtin && !m.id.trim().is_empty() && !m.name.trim().is_empty());
+    store.settings.background_tick_ms = store.settings.background_tick_ms.clamp(250, 10_000);
     Ok(store)
 }
 
@@ -122,7 +152,7 @@ pub fn import_profile_json(json: &str) -> Result<ResourceProfile, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AppBudgetRule, PriorityClass};
+    use crate::models::{AppBudgetRule, CoreRestrictionMode, PriorityClass};
 
     fn temp_test_file(name: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
@@ -138,6 +168,22 @@ mod tests {
 
         let mut store = ProfileStore {
             active_profile_index: 1,
+            settings: AppSettings {
+                minimize_to_tray_on_close: true,
+                start_minimized: true,
+                start_with_windows: false,
+                clear_masks_on_exit: false,
+                allow_cpu_set_on_games: true,
+                background_tick_ms: 750,
+            },
+            core_masks: vec![CoreMask {
+                id: "custom_stream".to_string(),
+                name: "OBS Stream Cores".to_string(),
+                description: "Last 4 E-cores for encoding".to_string(),
+                core_indices: vec![12, 13, 14, 15],
+                mode: CoreRestrictionMode::CpuSet,
+                is_builtin: false,
+            }],
             ..ProfileStore::default()
         };
         store.profiles.push(ResourceProfile {
@@ -152,6 +198,8 @@ mod tests {
             auto_activate_on_game: true,
             enable_high_performance_power: true,
             reserved_game_cores: 6,
+            game_core_mask_id: Some("builtin_p_cores".to_string()),
+            game_core_mode: CoreRestrictionMode::CpuSet,
             background_apps: vec![AppBudgetRule {
                 app_name: "Spotify".to_string(),
                 exe_name: "Spotify.exe".to_string(),
@@ -162,6 +210,8 @@ mod tests {
                 efficiency_mode: true,
                 priority_class: PriorityClass::Idle,
                 trim_working_set: true,
+                core_mask_id: Some("custom_stream".to_string()),
+                core_mode: CoreRestrictionMode::Affinity,
             }],
         });
 
@@ -170,6 +220,58 @@ mod tests {
         assert_eq!(store, loaded);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loads_v1_json_backward_compatibly() {
+        let v1_json = r#"{
+            "version": 1,
+            "active_profile_index": 0,
+            "profiles": [
+                {
+                    "id": "valorant-v1",
+                    "name": "Valorant v1",
+                    "description": "Legacy v1.0.0 profile",
+                    "target_game_exe": "VALORANT-Win64-Shipping.exe",
+                    "target_game_display_name": "Valorant",
+                    "target_ram_total_pct": 45.0,
+                    "game_ram_target_pct": 27.0,
+                    "anti_cheat_safe_mode": true,
+                    "auto_activate_on_game": true,
+                    "enable_high_performance_power": true,
+                    "reserved_game_cores": 0,
+                    "background_apps": [
+                        {
+                            "app_name": "Spotify",
+                            "exe_name": "Spotify.exe",
+                            "enabled": true,
+                            "ram_budget_pct": 9.0,
+                            "cpu_cap_pct": 8.0,
+                            "pin_to_background_cores": true,
+                            "efficiency_mode": true,
+                            "priority_class": "BelowNormal",
+                            "trim_working_set": true
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let loaded = load_store_from_str(v1_json).expect("v1 JSON should load cleanly");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles[0].game_core_mask_id, None);
+        assert_eq!(
+            loaded.profiles[0].game_core_mode,
+            CoreRestrictionMode::CpuSet
+        );
+        assert_eq!(loaded.profiles[0].background_apps[0].core_mask_id, None);
+        assert_eq!(
+            loaded.profiles[0].background_apps[0].core_mode,
+            CoreRestrictionMode::CpuSet
+        );
+        assert!(loaded.core_masks.is_empty());
+        assert_eq!(loaded.settings, AppSettings::default());
     }
 
     #[test]
