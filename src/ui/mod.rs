@@ -49,7 +49,19 @@ impl SystemBudgeterApp {
     ) -> Self {
         theme::apply_theme(&cc.egui_ctx);
         tray_handle.set_egui_context(cc.egui_ctx.clone());
+        // Capture the native Win32 HWND right after winit creates ViewportId::ROOT
+        // so direct tray ShowWindowAsync/SetForegroundWindow works even when started --minimized.
+        let _ = tray_handle.capture_main_hwnd();
 
+        Self::from_parts(engine, tray_rx, tray_handle, start_minimized)
+    }
+
+    fn from_parts(
+        engine: Arc<Mutex<AllocatorEngine>>,
+        tray_rx: Receiver<TrayCommand>,
+        tray_handle: TrayHandle,
+        start_minimized: bool,
+    ) -> Self {
         let initial_status = engine.lock().ok().map(|e| e.tray_status());
         if let Some(ref status) = initial_status {
             tray_handle.update_status(status.clone());
@@ -81,6 +93,7 @@ impl SystemBudgeterApp {
 
     fn perform_full_quit(&mut self, ctx: &egui::Context) {
         self.force_quit = true;
+        self.tray_handle.request_force_quit();
         self.is_hidden_to_tray = false;
         if !self.restored_on_exit {
             if let Ok(mut engine) = self.engine.lock() {
@@ -96,25 +109,43 @@ impl SystemBudgeterApp {
         self.is_hidden_to_tray = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
-}
 
-impl eframe::App for SystemBudgeterApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 1. Honor --minimized / start_minimized on the first rendered frame
-        if self.start_minimized && !self.did_initial_hide {
-            self.did_initial_hide = true;
-            self.hide_to_tray(ctx);
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.did_initial_hide = true;
+        self.is_hidden_to_tray = false;
+        // Clear any stale close request so reopening never trips hide-on-close.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        // Send Visible(true) FIRST so winit updates WindowFlags::VISIBLE before Minimized/Focus.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Processes atomic tray flags, queued tray commands, `--minimized` startup hiding, and
+    /// close-to-tray interception. Returns `true` when the main UI should render this frame.
+    fn process_tray_and_visibility(&mut self, ctx: &egui::Context) -> bool {
+        // 0. Ensure native main window HWND is cached for direct Win32 tray wakeup.
+        if self.tray_handle.main_hwnd() == 0 {
+            let _ = self.tray_handle.capture_main_hwnd();
         }
 
-        // 2. Poll incoming commands from the native System Tray thread
+        // 1. Honor atomic force-quit immediately (e.g. "Quit & Restore" from tray while hidden).
+        if self.tray_handle.is_force_quit_requested() {
+            self.perform_full_quit(ctx);
+            return false;
+        }
+
+        // 2. Drain both the atomic show flag and incoming commands BEFORE initial-hide logic
+        //    so opening from tray on a `--minimized` startup can never be overridden by frame 0.
+        let mut woke_by_show = self.tray_handle.take_show_requested();
+
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
                 TrayCommand::ShowWindow => {
-                    self.is_hidden_to_tray = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.request_repaint();
+                    woke_by_show = true;
                 }
                 TrayCommand::ToggleEnforcement => {
                     let status = self.engine.lock().ok().map(|mut engine| {
@@ -136,13 +167,21 @@ impl eframe::App for SystemBudgeterApp {
                 }
                 TrayCommand::Quit => {
                     self.perform_full_quit(ctx);
-                    return;
+                    return false;
                 }
             }
         }
 
-        // 3. Intercept window close (X button): hide silently to System Tray when configured
-        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
+        if woke_by_show {
+            self.restore_from_tray(ctx);
+        } else if self.start_minimized && !self.did_initial_hide {
+            // Honor --minimized / start_minimized strictly once on frame 0 if not woken.
+            self.did_initial_hide = true;
+            self.hide_to_tray(ctx);
+        }
+
+        // 3. Intercept window close (X button): hide silently to System Tray when configured.
+        if !woke_by_show && ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
             let minimize_to_tray = self
                 .engine
                 .lock()
@@ -154,10 +193,21 @@ impl eframe::App for SystemBudgeterApp {
             }
         }
 
-        // 4. Near-zero GUI CPU overhead while tucked in the System Tray
-        //    (Background watchdog thread continues ticking; TrayHandle wakes egui immediately on click.)
+        // 4. Near-zero GUI CPU overhead while tucked in the System Tray.
+        //    (Background watchdog thread ticks & handles tray actions directly; native Win32
+        //     tray wakeup restores WS_VISIBLE and triggers an immediate WM_PAINT -> update().)
         if self.is_hidden_to_tray {
             ctx.request_repaint_after(Duration::from_secs(2));
+            return false;
+        }
+
+        true
+    }
+}
+
+impl eframe::App for SystemBudgeterApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.process_tray_and_visibility(ctx) {
             return;
         }
 
@@ -564,4 +614,94 @@ pub fn run_app(
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::platform::tray::TrayController;
+
+    fn make_test_app(
+        start_minimized: bool,
+    ) -> (
+        SystemBudgeterApp,
+        mpsc::Sender<TrayCommand>,
+        TrayHandle,
+        TrayController,
+    ) {
+        let engine = Arc::new(Mutex::new(AllocatorEngine::new(true)));
+        let (controller, _ctrl_rx, handle) = TrayController::spawn();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let app = SystemBudgeterApp::from_parts(engine, ui_rx, handle.clone(), start_minimized);
+        (app, ui_tx, handle, controller)
+    }
+
+    #[test]
+    fn start_minimized_woken_before_frame_zero_never_rehides() {
+        let (mut app, _ui_tx, handle, mut controller) = make_test_app(true);
+        let ctx = egui::Context::default();
+
+        // Simulate user clicking tray icon before frame 0 ever ran on Windows (--minimized).
+        handle.request_show();
+
+        let should_render = app.process_tray_and_visibility(&ctx);
+        assert!(
+            should_render,
+            "Show request on --minimized startup must render immediately"
+        );
+        assert!(!app.is_hidden_to_tray);
+        assert!(app.did_initial_hide);
+
+        // Subsequent frame must stay visible (no hide loop).
+        assert!(app.process_tray_and_visibility(&ctx));
+        assert!(!app.is_hidden_to_tray);
+
+        controller.shutdown();
+    }
+
+    #[test]
+    fn hide_to_tray_then_show_command_and_atomic_wake_restore_cleanly() {
+        let (mut app, ui_tx, handle, mut controller) = make_test_app(false);
+        let ctx = egui::Context::default();
+
+        assert!(app.process_tray_and_visibility(&ctx));
+        app.hide_to_tray(&ctx);
+        assert!(app.is_hidden_to_tray);
+        assert!(!app.process_tray_and_visibility(&ctx));
+
+        // Wake via TrayCommand::ShowWindow
+        ui_tx.send(TrayCommand::ShowWindow).unwrap();
+        assert!(app.process_tray_and_visibility(&ctx));
+        assert!(!app.is_hidden_to_tray);
+
+        // Hide again and wake via atomic show_requested only
+        app.hide_to_tray(&ctx);
+        assert!(!app.process_tray_and_visibility(&ctx));
+        handle.request_show();
+        assert!(app.process_tray_and_visibility(&ctx));
+        assert!(!app.is_hidden_to_tray);
+
+        controller.shutdown();
+    }
+
+    #[test]
+    fn force_quit_while_hidden_restores_and_exits_immediately() {
+        let (mut app, _ui_tx, handle, mut controller) = make_test_app(true);
+        let ctx = egui::Context::default();
+
+        // Frame 0 hides to tray when not woken.
+        assert!(!app.process_tray_and_visibility(&ctx));
+        assert!(app.is_hidden_to_tray);
+
+        // Tray "Quit & Restore" sets force_quit while hidden.
+        handle.request_force_quit();
+        assert!(!app.process_tray_and_visibility(&ctx));
+        assert!(app.force_quit);
+        assert!(app.restored_on_exit);
+        assert!(!app.is_hidden_to_tray);
+
+        controller.shutdown();
+    }
 }

@@ -1,9 +1,11 @@
+use std::collections::{BTreeMap, HashMap};
+
 use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 
 use crate::branding;
-use crate::models::{AppStatusKind, CorePartition, CoreRestrictionMode, CpuTopology};
+use crate::models::{AppStatusKind, CorePartition, CoreRestrictionMode, CpuCoreInfo, CpuTopology};
 use crate::ui::theme;
 
 /// Renders the crisp vector **System Budgeter** logo mark at `size x size` points:
@@ -841,7 +843,9 @@ pub fn draw_per_core_heatmap(ui: &mut egui::Ui, topology: &CpuTopology, per_core
             );
 
             if is_hovered {
-                hovered_tip = Some(format_core_tooltip(idx, core_info, topology, usage, None));
+                hovered_tip = Some(format_core_tooltip(
+                    idx, None, core_info, topology, usage, None,
+                ));
             }
         }
 
@@ -920,17 +924,240 @@ pub fn format_core_summary(cores: &[usize]) -> String {
     parts.join(", ")
 }
 
-/// Computes a balanced grid column count for `total_cores` within `avail_w`.
-fn compute_grid_columns(total_cores: usize, avail_w: f32, min_cell_w: f32, cell_gap: f32) -> usize {
-    let total = total_cores.max(1);
-    let max_cols = ((avail_w + cell_gap) / (min_cell_w + cell_gap))
-        .floor()
-        .clamp(1.0, 16.0) as usize;
-    if total <= max_cols {
-        return total;
+/// Maximum vertical rows per column before splitting into an additional column.
+const PICKER_MAX_ROWS_PER_COL: usize = 16;
+const PICKER_ROW_HEIGHT: f32 = 24.0;
+const PICKER_ROW_GAP: f32 = 2.0;
+const PICKER_COL_WIDTH: f32 = 156.0;
+const PICKER_COL_GAP: f32 = 14.0;
+const PICKER_HEADER_HEIGHT: f32 = 20.0;
+const PICKER_CHECKBOX_SIZE: f32 = 18.0;
+
+/// Single logical processor row inside a vertical column of the CPU Set Setter core picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CorePickerItem {
+    logical_index: usize,
+    label: String,
+    physical_number: usize,
+}
+
+/// Vertical column of core checkboxes (e.g. P-Cores, E-Cores, CCD 0 / CCD 1, or balanced columns).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CorePickerColumn {
+    header: Option<String>,
+    items: Vec<CorePickerItem>,
+}
+
+fn format_core_row_label(
+    prefix: &str,
+    phys_num: usize,
+    thread_idx: usize,
+    threads_on_phys: usize,
+) -> String {
+    if threads_on_phys > 1 {
+        format!("{} {} T{}", prefix, phys_num, thread_idx)
+    } else {
+        format!("{} {}", prefix, phys_num)
     }
-    let rows = total.div_ceil(max_cols);
-    total.div_ceil(rows).clamp(1, max_cols)
+}
+
+/// Splits `items` into vertical columns of at most `PICKER_MAX_ROWS_PER_COL` rows each,
+/// keeping SMT sibling threads of the same physical core together whenever possible.
+fn split_into_columns(
+    items: Vec<CorePickerItem>,
+    min_cols: usize,
+    header: Option<&str>,
+) -> Vec<CorePickerColumn> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    let cols_needed = items
+        .len()
+        .div_ceil(PICKER_MAX_ROWS_PER_COL)
+        .max(min_cols.max(1))
+        .min(items.len());
+
+    if cols_needed <= 1 {
+        return vec![CorePickerColumn {
+            header: header.map(ToOwned::to_owned),
+            items,
+        }];
+    }
+
+    let mut columns = Vec::with_capacity(cols_needed);
+    let mut start = 0usize;
+    let total = items.len();
+
+    for col_idx in 0..cols_needed {
+        let remaining_items = total - start;
+        if remaining_items == 0 {
+            break;
+        }
+        let remaining_cols = cols_needed - col_idx;
+        if remaining_cols == 1 {
+            columns.push(CorePickerColumn {
+                header: header.map(ToOwned::to_owned),
+                items: items[start..].to_vec(),
+            });
+            break;
+        }
+
+        let mut count = remaining_items
+            .div_ceil(remaining_cols)
+            .min(PICKER_MAX_ROWS_PER_COL);
+
+        // Keep SMT siblings of the same physical core in the same column when possible.
+        let split_at = start + count;
+        if split_at < total
+            && items[split_at].physical_number == items[split_at - 1].physical_number
+        {
+            if count < PICKER_MAX_ROWS_PER_COL && remaining_items > count + 1 {
+                count += 1;
+            } else if count > 1
+                && (remaining_items - (count - 1)) <= (remaining_cols - 1) * PICKER_MAX_ROWS_PER_COL
+            {
+                count -= 1;
+            }
+        }
+
+        columns.push(CorePickerColumn {
+            header: header.map(ToOwned::to_owned),
+            items: items[start..start + count].to_vec(),
+        });
+        start += count;
+    }
+
+    columns
+}
+
+/// Builds the CPU Set Setter-style vertical multi-column checkbox layout from `topology`:
+///
+/// - **Intel Hybrid (`has_hybrid_cores`)**: P-Cores on the left (`P-Core <phys> T0/T1` or `P-Core <phys>`),
+///   E-Cores on the right (`E-Core <phys>` or `E-Core <phys> T0/T1`), with sequential physical core numbers
+///   assigned in ascending `logical_index` order of first appearance.
+/// - **AMD Dual-CCD (`!has_hybrid_cores && ccd_count > 1`)**: one vertical column per CCD (`CCD 0`, `CCD 1`, ...),
+///   rows labeled `Core <phys> T0/T1` (or `Core <phys>` if single-threaded).
+/// - **Standard CPUs**: 1 column if `<= 8` logical cores, 2 columns up to 32 cores, or additional columns
+///   of up to 16 rows for 32+ cores, laid out top-to-bottom column-major.
+fn build_core_picker_columns(topology: &CpuTopology) -> Vec<CorePickerColumn> {
+    let fallback;
+    let cores: Vec<&CpuCoreInfo> = if topology.cores.is_empty() {
+        fallback =
+            CpuTopology::flat_fallback(topology.logical_count.max(1), topology.cpu_brand.clone());
+        fallback.cores.iter().collect()
+    } else {
+        let mut sorted: Vec<&CpuCoreInfo> = topology.cores.iter().collect();
+        sorted.sort_by_key(|c| c.logical_index);
+        sorted.dedup_by_key(|c| c.logical_index);
+        sorted
+    };
+
+    // Assign sequential physical core numbers 0, 1, 2, ... grouped by `physical_core_index`
+    // in order of first appearance (lowest `logical_index`).
+    let mut phys_map: HashMap<u16, usize> = HashMap::new();
+    let mut phys_thread_totals: HashMap<u16, usize> = HashMap::new();
+    for core in &cores {
+        let next_num = phys_map.len();
+        phys_map.entry(core.physical_core_index).or_insert(next_num);
+        *phys_thread_totals
+            .entry(core.physical_core_index)
+            .or_insert(0) += 1;
+    }
+
+    let mut phys_thread_seen: HashMap<u16, usize> = HashMap::new();
+    struct ResolvedCore<'a> {
+        info: &'a CpuCoreInfo,
+        phys_num: usize,
+        thread_idx: usize,
+        threads_on_phys: usize,
+    }
+
+    let resolved: Vec<ResolvedCore<'_>> = cores
+        .iter()
+        .map(|&core| {
+            let phys_num = phys_map[&core.physical_core_index];
+            let threads_on_phys = phys_thread_totals[&core.physical_core_index];
+            let seen = phys_thread_seen
+                .entry(core.physical_core_index)
+                .or_insert(0);
+            let thread_idx = *seen;
+            *seen += 1;
+            ResolvedCore {
+                info: core,
+                phys_num,
+                thread_idx,
+                threads_on_phys,
+            }
+        })
+        .collect();
+
+    if topology.has_hybrid_cores {
+        let mut p_items = Vec::new();
+        let mut e_items = Vec::new();
+
+        for rc in resolved {
+            let is_p = rc.info.is_p_core && !rc.info.is_e_core;
+            let prefix = if is_p { "P-Core" } else { "E-Core" };
+            let item = CorePickerItem {
+                logical_index: rc.info.logical_index,
+                label: format_core_row_label(
+                    prefix,
+                    rc.phys_num,
+                    rc.thread_idx,
+                    rc.threads_on_phys,
+                ),
+                physical_number: rc.phys_num,
+            };
+            if is_p {
+                p_items.push(item);
+            } else {
+                e_items.push(item);
+            }
+        }
+
+        let mut cols = split_into_columns(p_items, 1, None);
+        cols.extend(split_into_columns(e_items, 1, None));
+        return cols;
+    }
+
+    if topology.ccd_count > 1 {
+        let mut ccd_groups: BTreeMap<u8, Vec<CorePickerItem>> = BTreeMap::new();
+        for rc in resolved {
+            ccd_groups
+                .entry(rc.info.ccd_index)
+                .or_default()
+                .push(CorePickerItem {
+                    logical_index: rc.info.logical_index,
+                    label: format_core_row_label(
+                        "Core",
+                        rc.phys_num,
+                        rc.thread_idx,
+                        rc.threads_on_phys,
+                    ),
+                    physical_number: rc.phys_num,
+                });
+        }
+
+        let mut cols = Vec::new();
+        for (ccd_idx, items) in ccd_groups {
+            let header = format!("CCD {}", ccd_idx);
+            cols.extend(split_into_columns(items, 1, Some(&header)));
+        }
+        return cols;
+    }
+
+    let items: Vec<CorePickerItem> = resolved
+        .into_iter()
+        .map(|rc| CorePickerItem {
+            logical_index: rc.info.logical_index,
+            label: format_core_row_label("Core", rc.phys_num, rc.thread_idx, rc.threads_on_phys),
+            physical_number: rc.phys_num,
+        })
+        .collect();
+
+    let min_cols = if items.len() <= 8 { 1 } else { 2 };
+    split_into_columns(items, min_cols, None)
 }
 
 /// Ensures `selected` is strictly sorted and deduplicated.
@@ -939,9 +1166,10 @@ fn normalize_core_indices(selected: &mut Vec<usize>) {
     selected.dedup();
 }
 
-/// CPU Set Setter-style interactive logical core picker with quick selection presets,
-/// checkbox-style core tiles (`C0..CN`, P/E, CCD, SMT tags, mini live load bar),
-/// click-toggle and left-mouse drag-painting, and a compact selection summary.
+/// CPU Set Setter-style interactive vertical multi-column logical core picker with
+/// quick selection presets, crisp dark checkboxes (`P-Core 0 T0`, `E-Core 8`, etc.),
+/// hover/focus blue row outline, rich hover tooltips, click-to-toggle and left-mouse
+/// drag-to-paint across any row/column, and a compact selection summary footer.
 ///
 /// Always keeps `selected` sorted and deduplicated. Returns `true` if `selected` changed.
 pub fn core_picker(
@@ -1045,9 +1273,14 @@ pub fn core_picker(
                 if topology.has_hybrid_cores {
                     let p_cores = topology.p_core_indices();
                     if !p_cores.is_empty()
-                        && quick_chip_button(ui, "P-cores", theme::ACCENT_GAME, Some(theme::ACCENT_GAME))
-                            .on_hover_text("Select all Performance cores (ideal for games)")
-                            .clicked()
+                        && quick_chip_button(
+                            ui,
+                            "P-cores",
+                            theme::ACCENT_GAME,
+                            Some(theme::ACCENT_GAME),
+                        )
+                        .on_hover_text("Select all Performance cores (ideal for games)")
+                        .clicked()
                         && apply_preset(selected, p_cores)
                     {
                         changed = true;
@@ -1055,9 +1288,14 @@ pub fn core_picker(
 
                     let e_cores = topology.e_core_indices();
                     if !e_cores.is_empty()
-                        && quick_chip_button(ui, "E-cores", theme::ACCENT_TEAL, Some(theme::ACCENT_TEAL))
-                            .on_hover_text("Select all Efficiency cores (ideal for background apps)")
-                            .clicked()
+                        && quick_chip_button(
+                            ui,
+                            "E-cores",
+                            theme::ACCENT_TEAL,
+                            Some(theme::ACCENT_TEAL),
+                        )
+                        .on_hover_text("Select all Efficiency cores (ideal for background apps)")
+                        .clicked()
                         && apply_preset(selected, e_cores)
                     {
                         changed = true;
@@ -1104,21 +1342,19 @@ pub fn core_picker(
                 }
             });
 
-            // 2. Click-and-drag checkbox core grid with per-picker transient drag state
+            // 2. Vertical multi-column checkbox core list with click & drag-to-paint
             let drag_state_id = ui.id().with("drag_paint_state");
             let mut drag_paint_state: Option<bool> = ui
                 .ctx()
                 .data(|d| d.get_temp(drag_state_id))
                 .unwrap_or(None);
 
-            if draw_core_picker_grid(
+            if draw_core_picker_columns(
                 ui,
                 topology,
-                &all_indices,
                 per_core_usage,
                 selected,
                 &mut drag_paint_state,
-                theme::ACCENT_CYAN,
             ) {
                 changed = true;
             }
@@ -1143,7 +1379,10 @@ pub fn core_picker(
                     selected_physical.len(),
                 )
             } else {
-                format!("{}/{} cores ({})", selected_count, total_cores, summary_ranges)
+                format!(
+                    "{}/{} cores ({})",
+                    selected_count, total_cores, summary_ranges
+                )
             };
 
             ui.horizontal_wrapped(|ui| {
@@ -1159,7 +1398,7 @@ pub fn core_picker(
                         }),
                 );
                 ui.label(
-                    RichText::new("Click or drag across tiles to paint")
+                    RichText::new("Click or drag across rows to toggle")
                         .size(10.5)
                         .color(theme::TEXT_MUTED),
                 );
@@ -1192,30 +1431,106 @@ fn quick_chip_button(
     ui.add(btn)
 }
 
-fn draw_core_picker_grid(
+fn draw_core_picker_columns(
     ui: &mut egui::Ui,
     topology: &CpuTopology,
-    all_indices: &[usize],
     per_core_usage: &[f32],
     selected_cores: &mut Vec<usize>,
     drag_paint_state: &mut Option<bool>,
-    accent: Color32,
+) -> bool {
+    let columns = build_core_picker_columns(topology);
+    if columns.is_empty() {
+        return false;
+    }
+
+    let has_headers = columns.iter().any(|c| c.header.is_some());
+    let header_offset = if has_headers {
+        PICKER_HEADER_HEIGHT
+    } else {
+        0.0
+    };
+    let max_rows = columns
+        .iter()
+        .map(|c| c.items.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let list_w = columns.len() as f32 * PICKER_COL_WIDTH
+        + (columns.len().saturating_sub(1) as f32) * PICKER_COL_GAP;
+    let rows_h =
+        max_rows as f32 * PICKER_ROW_HEIGHT + (max_rows.saturating_sub(1) as f32) * PICKER_ROW_GAP;
+    let list_h = header_offset + rows_h;
+
+    let mut changed = false;
+
+    egui::Frame::none()
+        .fill(Color32::from_rgb(19, 22, 28))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            let needs_h_scroll = list_w > ui.available_width();
+            if needs_h_scroll {
+                egui::ScrollArea::horizontal()
+                    .id_salt(ui.id().with("core_picker_hscroll"))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        changed = draw_core_picker_columns_inner(
+                            ui,
+                            topology,
+                            &columns,
+                            header_offset,
+                            Vec2::new(list_w, list_h),
+                            per_core_usage,
+                            selected_cores,
+                            drag_paint_state,
+                        );
+                    });
+            } else {
+                changed = draw_core_picker_columns_inner(
+                    ui,
+                    topology,
+                    &columns,
+                    header_offset,
+                    Vec2::new(list_w, list_h),
+                    per_core_usage,
+                    selected_cores,
+                    drag_paint_state,
+                );
+            }
+        });
+
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_core_picker_columns_inner(
+    ui: &mut egui::Ui,
+    topology: &CpuTopology,
+    columns: &[CorePickerColumn],
+    header_offset: f32,
+    list_size: Vec2,
+    per_core_usage: &[f32],
+    selected_cores: &mut Vec<usize>,
+    drag_paint_state: &mut Option<bool>,
 ) -> bool {
     let mut changed = false;
-    let total_cores = all_indices.len().max(1);
-    let avail_w = ui.available_width().max(200.0);
-    let cell_gap = 5.0;
-    let min_cell_w = 54.0;
-    let cols = compute_grid_columns(total_cores, avail_w, min_cell_w, cell_gap);
-    let rows = total_cores.div_ceil(cols);
-    let cell_w =
-        ((avail_w - cell_gap * (cols.saturating_sub(1) as f32)) / cols as f32).clamp(44.0, 88.0);
-    let cell_h = 48.0;
+    let (list_rect, response) = ui.allocate_exact_size(list_size, Sense::click_and_drag());
 
-    let grid_w = (cols as f32 * cell_w + (cols.saturating_sub(1) as f32) * cell_gap).min(avail_w);
-    let grid_h = rows as f32 * cell_h + (rows.saturating_sub(1) as f32) * cell_gap;
-    let (grid_rect, response) =
-        ui.allocate_exact_size(Vec2::new(grid_w, grid_h), Sense::click_and_drag());
+    let row_rect_for = |col_idx: usize, row_idx: usize| -> Rect {
+        let x = list_rect.left() + col_idx as f32 * (PICKER_COL_WIDTH + PICKER_COL_GAP);
+        let y =
+            list_rect.top() + header_offset + row_idx as f32 * (PICKER_ROW_HEIGHT + PICKER_ROW_GAP);
+        Rect::from_min_size(
+            Pos2::new(x, y),
+            Vec2::new(PICKER_COL_WIDTH, PICKER_ROW_HEIGHT),
+        )
+    };
+
+    let focus_id = response.id.with("focused_cell");
+    let mut focused_cell: Option<(usize, usize)> =
+        ui.ctx().data(|d| d.get_temp(focus_id)).unwrap_or(None);
 
     let (primary_pressed, primary_down, primary_released, pointer_pos) = ui.input(|i| {
         (
@@ -1226,34 +1541,39 @@ fn draw_core_picker_grid(
         )
     });
 
-    let hit_core = pointer_pos.and_then(|pos| {
-        if !grid_rect.contains(pos) {
+    let hit_slot: Option<(usize, usize, usize)> = pointer_pos.and_then(|pos| {
+        if !list_rect.contains(pos) {
             return None;
         }
-        for (slot, &core_idx) in all_indices.iter().enumerate() {
-            let row = slot / cols;
-            let col = slot % cols;
-            let x = grid_rect.left() + col as f32 * (cell_w + cell_gap);
-            let y = grid_rect.top() + row as f32 * (cell_h + cell_gap);
-            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
-            if rect.contains(pos) {
-                return Some(core_idx);
+        for (col_idx, col) in columns.iter().enumerate() {
+            for (row_idx, item) in col.items.iter().enumerate() {
+                if row_rect_for(col_idx, row_idx).contains(pos) {
+                    return Some((col_idx, row_idx, item.logical_index));
+                }
             }
         }
         None
     });
 
     // Start a drag-paint stroke only when this widget is directly interacted with (not occluded by a popup)
-    let pointer_targets_grid = response.hovered() || response.is_pointer_button_down_on();
-    if primary_pressed && pointer_targets_grid {
-        if let Some(core_idx) = hit_core {
+    let pointer_targets_list = response.hovered() || response.is_pointer_button_down_on();
+    if pointer_targets_list && hit_slot.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if primary_pressed && pointer_targets_list {
+        if let Some((col_idx, row_idx, core_idx)) = hit_slot {
+            response.request_focus();
+            focused_cell = Some((col_idx, row_idx));
             let next_state = !selected_cores.contains(&core_idx);
             *drag_paint_state = Some(next_state);
             set_core_selected(selected_cores, core_idx, next_state);
             changed = true;
         }
     } else if primary_down {
-        if let (Some(paint_on), Some(core_idx)) = (*drag_paint_state, hit_core) {
+        if let (Some(paint_on), Some((col_idx, row_idx, core_idx))) = (*drag_paint_state, hit_slot)
+        {
+            focused_cell = Some((col_idx, row_idx));
             if selected_cores.contains(&core_idx) != paint_on {
                 set_core_selected(selected_cores, core_idx, paint_on);
                 changed = true;
@@ -1265,191 +1585,212 @@ fn draw_core_picker_grid(
         *drag_paint_state = None;
     }
 
+    // Keyboard navigation and Space/Enter toggle when the list has keyboard focus
+    if response.has_focus() && !columns.is_empty() {
+        let (col_idx, row_idx) = focused_cell.unwrap_or((0, 0));
+        let mut ci = col_idx.min(columns.len().saturating_sub(1));
+        let mut ri = row_idx.min(columns[ci].items.len().saturating_sub(1));
+
+        let (up, down, left, right, toggle_key) = ui.input(|i| {
+            (
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::Space) || i.key_pressed(Key::Enter),
+            )
+        });
+
+        if up && ri > 0 {
+            ri -= 1;
+        }
+        if down && ri + 1 < columns[ci].items.len() {
+            ri += 1;
+        }
+        if left && ci > 0 {
+            ci -= 1;
+            ri = ri.min(columns[ci].items.len().saturating_sub(1));
+        }
+        if right && ci + 1 < columns.len() {
+            ci += 1;
+            ri = ri.min(columns[ci].items.len().saturating_sub(1));
+        }
+
+        focused_cell = Some((ci, ri));
+        if toggle_key {
+            if let Some(item) = columns.get(ci).and_then(|c| c.items.get(ri)) {
+                let next_state = !selected_cores.contains(&item.logical_index);
+                set_core_selected(selected_cores, item.logical_index, next_state);
+                changed = true;
+            }
+        }
+    } else if !response.has_focus() {
+        focused_cell = None;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(focus_id, focused_cell));
+
+    // Palette matching the clean dark CPU Set Setter vertical checkbox list
+    let hover_outline_blue = Color32::from_rgb(74, 158, 255); // #4A9EFF
+    let cb_unchecked_bg = Color32::from_rgb(24, 28, 35);
+    let cb_unchecked_hover_bg = Color32::from_rgb(31, 36, 45);
+    let cb_unchecked_border = Color32::from_rgb(75, 85, 99); // #4B5563
+    let cb_unchecked_hover_border = Color32::from_rgb(107, 114, 128);
+    let cb_checked_bg = Color32::from_rgb(41, 47, 57);
+    let cb_checked_hover_bg = Color32::from_rgb(49, 57, 70);
+    let cb_checked_border = Color32::from_rgb(98, 109, 125);
+    let cb_checked_hover_border = Color32::from_rgb(130, 143, 162);
+    let checkmark_color = Color32::from_rgb(248, 250, 252);
+    let label_color = Color32::from_rgb(226, 232, 240); // #E2E8F0
+    let label_active_color = Color32::from_rgb(241, 245, 249);
+
     let painter = ui.painter();
     let mut hovered_tip: Option<String> = None;
 
-    for (slot, &core_idx) in all_indices.iter().enumerate() {
-        let row = slot / cols;
-        let col = slot % cols;
-        let x = grid_rect.left() + col as f32 * (cell_w + cell_gap);
-        let y = grid_rect.top() + row as f32 * (cell_h + cell_gap);
-        let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
+    for (col_idx, col) in columns.iter().enumerate() {
+        let col_x = list_rect.left() + col_idx as f32 * (PICKER_COL_WIDTH + PICKER_COL_GAP);
 
-        let core_info = topology.cores.iter().find(|c| c.logical_index == core_idx);
-        let usage = per_core_usage
-            .get(core_idx)
-            .copied()
-            .or_else(|| core_info.map(|c| c.usage_pct))
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
-
-        let is_selected = selected_cores.contains(&core_idx);
-        let is_hovered = pointer_targets_grid && hit_core == Some(core_idx);
-        let rounding = Rounding::same(5.0);
-
-        let fill = if is_selected {
-            if is_hovered {
-                theme::with_alpha(accent, 84)
+        if let Some(ref header) = col.header {
+            let header_color = if col_idx % 2 == 0 {
+                theme::ACCENT_CYAN
             } else {
-                theme::with_alpha(accent, 52)
-            }
-        } else if is_hovered {
-            theme::BG_ELEVATED
-        } else {
-            theme::BG_INPUT
-        };
-
-        let border = if is_selected {
-            Stroke::new(if is_hovered { 2.0_f32 } else { 1.5_f32 }, accent)
-        } else if is_hovered {
-            Stroke::new(1.2_f32, theme::BORDER_STRONG)
-        } else {
-            Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
-        };
-
-        painter.rect_filled(rect, rounding, fill);
-        painter.rect_stroke(rect, rounding, border);
-
-        // Top-left: crisp checkbox square + core label C0..CN
-        let cb_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + 5.0, rect.top() + 5.5),
-            Vec2::splat(10.0),
-        );
-        if is_selected {
-            painter.rect_filled(cb_rect, Rounding::same(2.0), accent);
-            let p1 = Pos2::new(cb_rect.left() + 2.2, cb_rect.center().y + 0.3);
-            let p2 = Pos2::new(cb_rect.center().x - 0.6, cb_rect.bottom() - 2.3);
-            let p3 = Pos2::new(cb_rect.right() - 2.0, cb_rect.top() + 2.4);
-            let check_stroke = Stroke::new(1.6_f32, theme::BG_BASE);
-            painter.line_segment([p1, p2], check_stroke);
-            painter.line_segment([p2, p3], check_stroke);
-        } else {
-            painter.rect_filled(cb_rect, Rounding::same(2.0), theme::BG_BASE);
-            painter.rect_stroke(
-                cb_rect,
-                Rounding::same(2.0),
-                Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                theme::ACCENT_VIOLET
+            };
+            painter.text(
+                Pos2::new(col_x + 4.0, list_rect.top() + 7.5),
+                Align2::LEFT_CENTER,
+                header,
+                FontId::proportional(11.0),
+                header_color,
+            );
+            let rule_y = list_rect.top() + header_offset - 4.0;
+            painter.line_segment(
+                [
+                    Pos2::new(col_x + 4.0, rule_y),
+                    Pos2::new(col_x + PICKER_COL_WIDTH - 4.0, rule_y),
+                ],
+                Stroke::new(1.0_f32, theme::with_alpha(header_color, 75)),
             );
         }
 
-        painter.text(
-            Pos2::new(cb_rect.right() + 3.5, rect.top() + 5.0),
-            Align2::LEFT_TOP,
-            format!("C{}", core_idx),
-            FontId::monospace(10.5),
+        for (row_idx, item) in col.items.iter().enumerate() {
+            let row_rect = row_rect_for(col_idx, row_idx);
+            let core_idx = item.logical_index;
+            let is_selected = selected_cores.contains(&core_idx);
+            let is_hovered =
+                pointer_targets_list && hit_slot.map(|(_, _, idx)| idx) == Some(core_idx);
+            let is_kb_focused = response.has_focus() && focused_cell == Some((col_idx, row_idx));
+            let highlight_row = is_hovered || is_kb_focused;
+
+            // Crisp blue row outline on hover or keyboard focus (like `P-Core 5 T1` in reference UI)
+            if highlight_row {
+                painter.rect_filled(
+                    row_rect,
+                    Rounding::same(2.0),
+                    theme::with_alpha(hover_outline_blue, 14),
+                );
+                painter.rect_stroke(
+                    row_rect,
+                    Rounding::same(2.0),
+                    Stroke::new(1.0_f32, hover_outline_blue),
+                );
+            }
+
+            // Crisp 18x18 dark square checkbox with 3px rounding
+            let cb_rect = Rect::from_min_size(
+                Pos2::new(
+                    row_rect.left() + 4.0,
+                    row_rect.center().y - PICKER_CHECKBOX_SIZE * 0.5,
+                ),
+                Vec2::splat(PICKER_CHECKBOX_SIZE),
+            );
+            let cb_rounding = Rounding::same(3.0);
+
             if is_selected {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::TEXT_SECONDARY
-            },
-        );
-
-        // Top-right: P/E or CCD tag
-        if let Some(info) = core_info {
-            let (tag_text, tag_color) = if topology.has_hybrid_cores {
-                if info.is_p_core {
-                    ("P".to_string(), theme::ACCENT_GAME)
-                } else {
-                    ("E".to_string(), theme::ACCENT_TEAL)
-                }
-            } else if topology.ccd_count > 1 {
-                let c = if info.ccd_index == 0 {
-                    theme::ACCENT_CYAN
-                } else {
-                    theme::ACCENT_VIOLET
-                };
-                (format!("D{}", info.ccd_index), c)
-            } else {
-                (String::new(), theme::TEXT_MUTED)
-            };
-
-            if !tag_text.is_empty() {
-                painter.text(
-                    Pos2::new(rect.right() - 4.5, rect.top() + 5.0),
-                    Align2::RIGHT_TOP,
-                    tag_text,
-                    FontId::monospace(9.0),
-                    if is_selected {
-                        tag_color
+                painter.rect_filled(
+                    cb_rect,
+                    cb_rounding,
+                    if highlight_row {
+                        cb_checked_hover_bg
                     } else {
-                        theme::with_alpha(tag_color, 175)
+                        cb_checked_bg
                     },
                 );
-            }
-        }
+                painter.rect_stroke(
+                    cb_rect,
+                    cb_rounding,
+                    Stroke::new(
+                        1.2_f32,
+                        if highlight_row {
+                            cb_checked_hover_border
+                        } else {
+                            cb_checked_border
+                        },
+                    ),
+                );
 
-        // Middle row: live usage % (left) + SMT / secondary CCD badge (right)
-        let mid_y = rect.top() + 26.5;
-        painter.text(
-            Pos2::new(rect.left() + 5.0, mid_y),
-            Align2::LEFT_CENTER,
-            format!("{:.0}%", usage),
-            FontId::monospace(9.5),
-            if is_selected {
-                theme::TEXT_PRIMARY
+                // Crisp bright white vector checkmark painted via line_segment (never relies on Unicode glyphs)
+                let p1 = Pos2::new(cb_rect.left() + 4.0, cb_rect.center().y + 0.4);
+                let p2 = Pos2::new(cb_rect.left() + 7.5, cb_rect.bottom() - 4.4);
+                let p3 = Pos2::new(cb_rect.right() - 3.6, cb_rect.top() + 4.6);
+                let check_stroke = Stroke::new(2.0_f32, checkmark_color);
+                painter.line_segment([p1, p2], check_stroke);
+                painter.circle_filled(p2, 0.9, checkmark_color);
+                painter.line_segment([p2, p3], check_stroke);
             } else {
-                theme::TEXT_MUTED
-            },
-        );
-
-        if let Some(info) = core_info {
-            let secondary_tag = match (
-                topology.has_hybrid_cores && topology.ccd_count > 1,
-                info.is_smt_sibling,
-            ) {
-                (true, true) if cell_w >= 68.0 => {
-                    Some((format!("D{}·S", info.ccd_index), theme::TEXT_SECONDARY))
-                }
-                (_, true) => Some(("SMT".to_string(), theme::TEXT_MUTED)),
-                (true, false) => {
-                    let c = if info.ccd_index == 0 {
-                        theme::ACCENT_CYAN
+                painter.rect_filled(
+                    cb_rect,
+                    cb_rounding,
+                    if highlight_row {
+                        cb_unchecked_hover_bg
                     } else {
-                        theme::ACCENT_VIOLET
-                    };
-                    Some((format!("D{}", info.ccd_index), theme::with_alpha(c, 190)))
-                }
-                (false, false) => None,
-            };
-            if let Some((tag, color)) = secondary_tag {
-                painter.text(
-                    Pos2::new(rect.right() - 4.5, mid_y),
-                    Align2::RIGHT_CENTER,
-                    tag,
-                    FontId::proportional(8.5),
-                    color,
+                        cb_unchecked_bg
+                    },
+                );
+                painter.rect_stroke(
+                    cb_rect,
+                    cb_rounding,
+                    Stroke::new(
+                        1.2_f32,
+                        if highlight_row {
+                            cb_unchecked_hover_border
+                        } else {
+                            cb_unchecked_border
+                        },
+                    ),
                 );
             }
-        }
 
-        // Bottom: mini live CPU utilization bar
-        let bar_margin = 5.0;
-        let bar_h = 4.0;
-        let bar_bg = Rect::from_min_max(
-            Pos2::new(rect.left() + bar_margin, rect.bottom() - bar_h - 4.5),
-            Pos2::new(rect.right() - bar_margin, rect.bottom() - 4.5),
-        );
-        painter.rect_filled(bar_bg, Rounding::same(2.0), theme::BG_BASE);
-
-        let load_w = bar_bg.width() * (usage / 100.0);
-        if load_w >= 1.5 {
-            let load_rect =
-                Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.left() + load_w, bar_bg.max.y));
-            painter.rect_filled(
-                load_rect,
-                Rounding::same(2.0),
-                theme::core_usage_color(usage),
+            // Clean off-white row label directly to the right of the checkbox
+            painter.text(
+                Pos2::new(cb_rect.right() + 9.0, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                &item.label,
+                FontId::proportional(13.0),
+                if highlight_row || is_selected {
+                    label_active_color
+                } else {
+                    label_color
+                },
             );
-        }
 
-        if is_hovered {
-            hovered_tip = Some(format_core_tooltip(
-                core_idx,
-                core_info,
-                topology,
-                usage,
-                Some(is_selected),
-            ));
+            if is_hovered {
+                let core_info = topology.cores.iter().find(|c| c.logical_index == core_idx);
+                let usage = per_core_usage
+                    .get(core_idx)
+                    .copied()
+                    .or_else(|| core_info.map(|c| c.usage_pct))
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 100.0);
+                hovered_tip = Some(format_core_tooltip(
+                    core_idx,
+                    Some(&item.label),
+                    core_info,
+                    topology,
+                    usage,
+                    Some(is_selected),
+                ));
+            }
         }
     }
 
@@ -1460,9 +1801,9 @@ fn draw_core_picker_grid(
     changed
 }
 
-/// Interactive CPU Set Setter-style click-and-drag logical core selector grid.
+/// Interactive CPU Set Setter-style click-and-drag logical core selector list.
 ///
-/// Clicking any core tile toggles its inclusion and dragging across neighboring tiles
+/// Clicking any core row toggles its inclusion and dragging across rows or columns
 /// paints that same selected/unselected state smoothly in a single sweep.
 /// Returns `true` if `selected_cores` was modified on this frame.
 pub fn draw_interactive_core_grid(
@@ -1471,29 +1812,14 @@ pub fn draw_interactive_core_grid(
     per_core_usage: &[f32],
     selected_cores: &mut Vec<usize>,
     drag_paint_state: &mut Option<bool>,
-    mode: CoreRestrictionMode,
+    _mode: CoreRestrictionMode,
 ) -> bool {
-    let all_indices: Vec<usize> = if topology.cores.is_empty() {
-        (0..topology.logical_count.max(1)).collect()
-    } else {
-        let mut v = topology.all_core_indices();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    let accent = match mode {
-        CoreRestrictionMode::CpuSet => theme::ACCENT_CYAN,
-        CoreRestrictionMode::Affinity => theme::ACCENT_AMBER,
-        CoreRestrictionMode::None => theme::ACCENT_DISCORD,
-    };
-    draw_core_picker_grid(
+    draw_core_picker_columns(
         ui,
         topology,
-        &all_indices,
         per_core_usage,
         selected_cores,
         drag_paint_state,
-        accent,
     )
 }
 
@@ -1510,12 +1836,17 @@ fn set_core_selected(selected: &mut Vec<usize>, core_idx: usize, enable: bool) {
 
 fn format_core_tooltip(
     idx: usize,
-    info: Option<&crate::models::CpuCoreInfo>,
+    display_label: Option<&str>,
+    info: Option<&CpuCoreInfo>,
     topology: &CpuTopology,
     usage: f32,
     selected: Option<bool>,
 ) -> String {
-    let mut lines = vec![format!("Logical Core C{} — {:.1}% load", idx, usage)];
+    let header = match display_label {
+        Some(label) => format!("{} (Logical CPU C{}) — {:.1}% load", label, idx, usage),
+        None => format!("Logical Core C{} — {:.1}% load", idx, usage),
+    };
+    let mut lines = vec![header];
     if let Some(c) = info {
         let mut attrs = Vec::new();
         attrs.push(format!("Physical Core #{}", c.physical_core_index));
@@ -1555,6 +1886,81 @@ fn format_core_tooltip(
 mod tests {
     use super::*;
 
+    fn make_intel_hybrid_topology(p_phys_count: usize, e_phys_count: usize) -> CpuTopology {
+        let mut cores = Vec::with_capacity(p_phys_count * 2 + e_phys_count);
+        for p in 0..p_phys_count {
+            for t in 0..2 {
+                let logical = p * 2 + t;
+                cores.push(CpuCoreInfo {
+                    logical_index: logical,
+                    cpu_set_id: 256 + logical as u32,
+                    physical_core_index: p as u16,
+                    efficiency_class: 1,
+                    is_p_core: true,
+                    is_e_core: false,
+                    ccd_index: 0,
+                    is_smt_sibling: t == 1,
+                    usage_pct: 0.0,
+                });
+            }
+        }
+        let e_start = p_phys_count * 2;
+        for e in 0..e_phys_count {
+            let logical = e_start + e;
+            cores.push(CpuCoreInfo {
+                logical_index: logical,
+                cpu_set_id: 256 + logical as u32,
+                physical_core_index: (p_phys_count + e) as u16,
+                efficiency_class: 0,
+                is_p_core: false,
+                is_e_core: true,
+                ccd_index: 1,
+                is_smt_sibling: false,
+                usage_pct: 0.0,
+            });
+        }
+        CpuTopology {
+            logical_count: cores.len(),
+            physical_count: p_phys_count + e_phys_count,
+            has_hybrid_cores: true,
+            ccd_count: 2,
+            has_smt: true,
+            cpu_brand: format!("Intel Hybrid {}P+{}E", p_phys_count, e_phys_count),
+            cores,
+        }
+    }
+
+    fn make_amd_dual_ccd_topology(cores_per_ccd: usize) -> CpuTopology {
+        let total_phys = cores_per_ccd * 2;
+        let mut cores = Vec::with_capacity(total_phys * 2);
+        for phys in 0..total_phys {
+            let ccd = (phys / cores_per_ccd) as u8;
+            for t in 0..2 {
+                let logical = phys * 2 + t;
+                cores.push(CpuCoreInfo {
+                    logical_index: logical,
+                    cpu_set_id: 256 + logical as u32,
+                    physical_core_index: phys as u16,
+                    efficiency_class: 0,
+                    is_p_core: true,
+                    is_e_core: false,
+                    ccd_index: ccd,
+                    is_smt_sibling: t == 1,
+                    usage_pct: 0.0,
+                });
+            }
+        }
+        CpuTopology {
+            logical_count: cores.len(),
+            physical_count: total_phys,
+            has_hybrid_cores: false,
+            ccd_count: 2,
+            has_smt: true,
+            cpu_brand: format!("AMD Ryzen {}C/{}T Dual-CCD", total_phys, total_phys * 2),
+            cores,
+        }
+    }
+
     #[test]
     fn format_core_summary_compresses_ranges() {
         assert_eq!(format_core_summary(&[]), "None");
@@ -1565,16 +1971,6 @@ mod tests {
     }
 
     #[test]
-    fn grid_columns_wrap_cleanly_for_4_to_64_cores() {
-        assert_eq!(compute_grid_columns(4, 500.0, 54.0, 5.0), 4);
-        assert_eq!(compute_grid_columns(8, 500.0, 54.0, 5.0), 8);
-        assert_eq!(compute_grid_columns(16, 600.0, 54.0, 5.0), 8);
-        assert_eq!(compute_grid_columns(32, 600.0, 54.0, 5.0), 8);
-        assert_eq!(compute_grid_columns(64, 1000.0, 54.0, 5.0), 16);
-        assert!(compute_grid_columns(64, 300.0, 54.0, 5.0) <= 5);
-    }
-
-    #[test]
     fn normalize_core_indices_sorts_and_dedups() {
         let mut v = vec![5, 2, 5, 0, 3, 2];
         normalize_core_indices(&mut v);
@@ -1582,9 +1978,138 @@ mod tests {
     }
 
     #[test]
-    fn core_picker_renders_cleanly_for_4_16_and_64_cores() {
+    fn intel_hybrid_8p16t_16e_matches_reference_columns_and_labels() {
+        let topo = make_intel_hybrid_topology(8, 16);
+        let cols = build_core_picker_columns(&topo);
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].header, None);
+        assert_eq!(cols[1].header, None);
+
+        let expected_p: Vec<String> = (0..8)
+            .flat_map(|p| [format!("P-Core {} T0", p), format!("P-Core {} T1", p)])
+            .collect();
+        let actual_p: Vec<String> = cols[0].items.iter().map(|i| i.label.clone()).collect();
+        assert_eq!(actual_p, expected_p);
+        assert_eq!(
+            cols[0]
+                .items
+                .iter()
+                .map(|i| i.logical_index)
+                .collect::<Vec<_>>(),
+            (0..16).collect::<Vec<_>>()
+        );
+
+        let expected_e: Vec<String> = (8..24).map(|e| format!("E-Core {}", e)).collect();
+        let actual_e: Vec<String> = cols[1].items.iter().map(|i| i.label.clone()).collect();
+        assert_eq!(actual_e, expected_e);
+        assert_eq!(
+            cols[1]
+                .items
+                .iter()
+                .map(|i| i.logical_index)
+                .collect::<Vec<_>>(),
+            (16..32).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn intel_hybrid_4p8t_8e_demo_simulator_labels() {
+        let topo = make_intel_hybrid_topology(4, 8);
+        let cols = build_core_picker_columns(&topo);
+        assert_eq!(cols.len(), 2);
+
+        let actual_p: Vec<&str> = cols[0].items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            actual_p,
+            vec![
+                "P-Core 0 T0",
+                "P-Core 0 T1",
+                "P-Core 1 T0",
+                "P-Core 1 T1",
+                "P-Core 2 T0",
+                "P-Core 2 T1",
+                "P-Core 3 T0",
+                "P-Core 3 T1",
+            ]
+        );
+
+        let actual_e: Vec<&str> = cols[1].items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            actual_e,
+            vec![
+                "E-Core 4",
+                "E-Core 5",
+                "E-Core 6",
+                "E-Core 7",
+                "E-Core 8",
+                "E-Core 9",
+                "E-Core 10",
+                "E-Core 11",
+            ]
+        );
+    }
+
+    #[test]
+    fn amd_dual_ccd_16c32t_builds_two_ccd_columns() {
+        let topo = make_amd_dual_ccd_topology(8);
+        let cols = build_core_picker_columns(&topo);
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].header.as_deref(), Some("CCD 0"));
+        assert_eq!(cols[1].header.as_deref(), Some("CCD 1"));
+
+        let expected_ccd0: Vec<String> = (0..8)
+            .flat_map(|p| [format!("Core {} T0", p), format!("Core {} T1", p)])
+            .collect();
+        let expected_ccd1: Vec<String> = (8..16)
+            .flat_map(|p| [format!("Core {} T0", p), format!("Core {} T1", p)])
+            .collect();
+
+        assert_eq!(
+            cols[0]
+                .items
+                .iter()
+                .map(|i| i.label.clone())
+                .collect::<Vec<_>>(),
+            expected_ccd0
+        );
+        assert_eq!(
+            cols[1]
+                .items
+                .iter()
+                .map(|i| i.label.clone())
+                .collect::<Vec<_>>(),
+            expected_ccd1
+        );
+    }
+
+    #[test]
+    fn non_smt_8c8t_omits_thread_suffix_and_uses_single_column() {
+        let topo = CpuTopology::flat_fallback(8, "8C/8T CPU".to_string());
+        let cols = build_core_picker_columns(&topo);
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].header, None);
+        let labels: Vec<String> = cols[0].items.iter().map(|i| i.label.clone()).collect();
+        let expected: Vec<String> = (0..8).map(|i| format!("Core {}", i)).collect();
+        assert_eq!(labels, expected);
+    }
+
+    #[test]
+    fn standard_64_core_splits_into_four_columns_of_sixteen_rows() {
+        let topo = CpuTopology::flat_fallback(64, "64-Core CPU".to_string());
+        let cols = build_core_picker_columns(&topo);
+        assert_eq!(cols.len(), 4);
+        for col in &cols {
+            assert!(col.items.len() <= PICKER_MAX_ROWS_PER_COL);
+            assert_eq!(col.items.len(), 16);
+        }
+        assert_eq!(cols[0].items[0].label, "Core 0");
+        assert_eq!(cols[3].items[15].label, "Core 63");
+    }
+
+    #[test]
+    fn core_picker_renders_cleanly_for_4_16_24_and_64_cores() {
         let ctx = egui::Context::default();
-        for core_count in [4usize, 16, 64] {
+        for core_count in [4usize, 16, 24, 64] {
             let topo = CpuTopology::flat_fallback(core_count, format!("{}-Core CPU", core_count));
             let usage = vec![35.0_f32; core_count];
             let mut selected = vec![3, 1, 3, 0];
@@ -1601,6 +2126,23 @@ mod tests {
                 });
             });
             assert_eq!(selected, vec![0, 1, 3]);
+        }
+
+        // Also render Intel Hybrid 8P(16T) + 16E and AMD Dual-CCD 16C/32T topologies
+        for (tag, topo) in [
+            ("hybrid_32t", make_intel_hybrid_topology(8, 16)),
+            ("amd_dual_ccd_32t", make_amd_dual_ccd_topology(8)),
+        ] {
+            let usage = vec![25.0_f32; topo.logical_count];
+            let mut selected = vec![2, 4, 6, 8, 10, 12, 14];
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let changed =
+                        core_picker(ui, ("test_picker_topo", tag), &topo, &usage, &mut selected);
+                    assert!(!changed);
+                });
+            });
+            assert!(!output.shapes.is_empty());
         }
     }
 }

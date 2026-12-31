@@ -487,7 +487,7 @@ fn render_processes_panel(
 
         egui::ScrollArea::vertical()
             .id_salt("cores_processes_list_scroll")
-            .max_height(370.0)
+            .max_height(440.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
@@ -880,11 +880,11 @@ fn render_process_inspector_panel(
             &mut state.picker_cores,
         );
 
-        // Mode toggle row: CPU Set vs Hard Affinity (games locked to CPU Set only)
+        // Mask type toggle row directly below the core checkbox list (matches CPU Set Setter layout)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
             ui.label(
-                RichText::new("Mode:")
+                RichText::new("Mask type:")
                     .size(12.0)
                     .strong()
                     .color(theme::TEXT_SECONDARY),

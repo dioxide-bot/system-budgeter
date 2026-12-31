@@ -1,5 +1,5 @@
 use crate::branding::APP_NAME;
-use crate::platform::TrayStatusUpdate;
+use crate::platform::{TrayCommand, TrayStatusUpdate};
 
 /// Named Windows kernel mutex enforcing a single running instance per user logon session.
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\SystemBudgeter_SingleInstance_Mutex";
@@ -9,6 +9,137 @@ pub const TRAY_CLASS_NAME: &str = "SystemBudgeterTrayWindow";
 
 /// Hidden Win32 tray host window title matched by `FindWindowW` when waking an existing instance.
 pub const TRAY_WINDOW_TITLE: &str = "SystemBudgeterTrayHost";
+
+/// Win32 `WM_APP` base (`0x8000`) and custom tray host window messages.
+pub const WM_APP_BASE: u32 = 0x8000;
+pub const WM_TRAY_ICON_MSG: u32 = WM_APP_BASE + 1;
+pub const WM_TRAY_UPDATE_TIP_MSG: u32 = WM_APP_BASE + 2;
+pub const WM_TRAY_SHUTDOWN_MSG: u32 = WM_APP_BASE + 3;
+pub const WM_APP_SHOW_EXISTING_MSG: u32 = WM_APP_BASE + 4;
+
+/// Tray context menu command identifiers.
+pub const ID_MENU_OPEN: usize = 1001;
+pub const ID_MENU_TOGGLE: usize = 1002;
+pub const ID_MENU_RESTORE: usize = 1003;
+pub const ID_MENU_QUIT: usize = 1004;
+
+/// Standard Win32 notification-area callback event codes (low word of `lParam` on `WM_TRAY_ICON`).
+pub const TRAY_EVENT_CONTEXTMENU: u32 = 0x007B; // WM_CONTEXTMENU
+pub const TRAY_EVENT_LBUTTONUP: u32 = 0x0202; // WM_LBUTTONUP
+pub const TRAY_EVENT_LBUTTONDBLCLK: u32 = 0x0203; // WM_LBUTTONDBLCLK
+pub const TRAY_EVENT_RBUTTONUP: u32 = 0x0205; // WM_RBUTTONUP
+pub const TRAY_EVENT_NIN_SELECT: u32 = 0x0400; // NIN_SELECT (WM_USER + 0)
+pub const TRAY_EVENT_NIN_KEYSELECT: u32 = 0x0401; // NIN_KEYSELECT (NIN_SELECT | NINF_KEY)
+
+/// High-level action classified from a raw Win32 tray icon callback event (`WM_TRAY_ICON`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayIconCallbackAction {
+    /// Restore / show and focus the main System Budgeter window.
+    ShowWindow,
+    /// Display the native Win32 tray popup context menu at the cursor.
+    OpenContextMenu,
+}
+
+/// Classifies a low-word Win32 tray icon callback event (`lparam & 0xFFFF`).
+///
+/// Single left-click, double-click, and keyboard activation (`NIN_SELECT` / `NIN_KEYSELECT`)
+/// all immediately open/restore the window; right-click / context-menu opens the popup menu.
+pub fn classify_tray_icon_event(event: u32) -> Option<TrayIconCallbackAction> {
+    match event {
+        TRAY_EVENT_LBUTTONUP
+        | TRAY_EVENT_LBUTTONDBLCLK
+        | TRAY_EVENT_NIN_SELECT
+        | TRAY_EVENT_NIN_KEYSELECT => Some(TrayIconCallbackAction::ShowWindow),
+        TRAY_EVENT_RBUTTONUP | TRAY_EVENT_CONTEXTMENU => {
+            Some(TrayIconCallbackAction::OpenContextMenu)
+        }
+        _ => None,
+    }
+}
+
+/// Maps a Win32 `TrackPopupMenu(..., TPM_RETURNCMD, ...)` selection ID into a [`TrayCommand`].
+pub fn classify_menu_selection(selected_id: usize) -> Option<TrayCommand> {
+    match selected_id {
+        ID_MENU_OPEN => Some(TrayCommand::ShowWindow),
+        ID_MENU_TOGGLE => Some(TrayCommand::ToggleEnforcement),
+        ID_MENU_RESTORE => Some(TrayCommand::RestoreAll),
+        ID_MENU_QUIT => Some(TrayCommand::Quit),
+        _ => None,
+    }
+}
+
+/// Maps custom app messages delivered to the hidden tray host window into a [`TrayCommand`].
+pub fn classify_tray_app_message(msg: u32) -> Option<TrayCommand> {
+    match msg {
+        WM_APP_SHOW_EXISTING_MSG => Some(TrayCommand::ShowWindow),
+        _ => None,
+    }
+}
+
+/// Metadata describing a candidate top-level Win32 window when locating the main GUI `HWND`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowCandidate<'a> {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub has_owner: bool,
+    pub is_tool_window: bool,
+    pub title: &'a str,
+    pub class_name: &'a str,
+}
+
+/// Scores a candidate top-level window for being the main `eframe`/`winit` application window.
+///
+/// Works even when the target window is hidden (`SW_HIDE` / `--minimized`), while rejecting
+/// other processes, the hidden tray host window, winit's internal thread event target window,
+/// owned dialogs, and tool windows.
+pub fn score_main_app_window(
+    candidate: &WindowCandidate<'_>,
+    current_pid: u32,
+    tray_hwnd: isize,
+) -> Option<u8> {
+    if candidate.hwnd == 0 || candidate.hwnd == tray_hwnd {
+        return None;
+    }
+    if candidate.pid != current_pid {
+        return None;
+    }
+    if candidate.has_owner || candidate.is_tool_window {
+        return None;
+    }
+    if candidate.class_name == TRAY_CLASS_NAME
+        || candidate.title == TRAY_WINDOW_TITLE
+        || candidate.class_name == "Winit Thread Event Target"
+    {
+        return None;
+    }
+
+    let title_trimmed = candidate.title.trim();
+    if title_trimmed == APP_NAME {
+        return Some(100);
+    }
+    if title_trimmed.contains(APP_NAME) {
+        return Some(90);
+    }
+    if candidate.class_name.eq_ignore_ascii_case("Window Class") {
+        return Some(50);
+    }
+    None
+}
+
+/// Selects the highest-scoring main application `HWND` from a slice of candidate windows.
+pub fn select_best_main_app_hwnd(
+    candidates: &[WindowCandidate<'_>],
+    current_pid: u32,
+    tray_hwnd: isize,
+) -> Option<isize> {
+    candidates
+        .iter()
+        .filter_map(|c| {
+            score_main_app_window(c, current_pid, tray_hwnd).map(|score| (score, c.hwnd))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, hwnd)| hwnd)
+}
 
 /// Operations emitted by [`TrayIconMachine`] to drive `Shell_NotifyIconW` without ever duplicating icons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,7 +328,7 @@ mod platform_impl {
         HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, TRUE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO,
+        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, InvalidateRect, ReleaseDC, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows_sys::Win32::System::Console::{
@@ -205,40 +336,41 @@ mod platform_impl {
         CTRL_SHUTDOWN_EVENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcessId, GetCurrentThreadId,
+    };
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-        FindWindowW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-        UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING,
-        MSG, MSGFLT_ALLOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-        WS_OVERLAPPED,
+        AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, ChangeWindowMessageFilterEx,
+        CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows, EnumWindows, FindWindowW,
+        GetClassNameW, GetCursorPos, GetMessageW, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SetForegroundWindow, SetWindowPos, ShowWindowAsync, TrackPopupMenu, TranslateMessage,
+        UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE, GW_OWNER, HICON,
+        HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+        SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE,
+        SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE, WM_NULL, WNDCLASSEXW,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
     use super::{
-        classify_mutex_result, format_tray_tooltip, SingleInstanceDecision, TrayIconAction,
-        TrayIconMachine, SINGLE_INSTANCE_MUTEX_NAME, TRAY_CLASS_NAME, TRAY_WINDOW_TITLE,
+        classify_menu_selection, classify_mutex_result, classify_tray_app_message,
+        classify_tray_icon_event, format_tray_tooltip, score_main_app_window,
+        SingleInstanceDecision, TrayIconAction, TrayIconCallbackAction, TrayIconMachine,
+        WindowCandidate, ID_MENU_OPEN, ID_MENU_QUIT, ID_MENU_RESTORE, ID_MENU_TOGGLE,
+        SINGLE_INSTANCE_MUTEX_NAME, TRAY_CLASS_NAME, TRAY_WINDOW_TITLE, WM_APP_SHOW_EXISTING_MSG,
+        WM_TRAY_ICON_MSG, WM_TRAY_SHUTDOWN_MSG, WM_TRAY_UPDATE_TIP_MSG,
     };
     use crate::branding::{logo_bgra, APP_NAME};
     use crate::platform::{TrayCommand, TrayStatusUpdate};
 
     const TRAY_ICON_ID: u32 = 1;
-    const WM_TRAY_ICON: u32 = WM_APP + 1;
-    const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
-    const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
-    const WM_APP_SHOW_EXISTING: u32 = WM_APP + 4;
-
-    const IDM_OPEN: usize = 1001;
-    const IDM_TOGGLE_ENFORCEMENT: usize = 1002;
-    const IDM_RESTORE_ALL: usize = 1003;
-    const IDM_QUIT: usize = 1004;
 
     /// Global active tray host `HWND` used by the Win32 console/logoff handler to guarantee
     /// immediate `NIM_DELETE` cleanup on Ctrl+C, console close, logoff, or shutdown.
@@ -276,7 +408,7 @@ mod platform_impl {
                 if hwnd_raw != 0 {
                     let hwnd = hwnd_raw as HWND;
                     delete_icon_raw(hwnd);
-                    PostMessageW(hwnd, WM_TRAY_SHUTDOWN, 0, 0);
+                    PostMessageW(hwnd, WM_TRAY_SHUTDOWN_MSG, 0, 0);
                 }
             }
             _ => {}
@@ -300,7 +432,7 @@ mod platform_impl {
         ///
         /// - Returns `Some(SingleInstanceGuard)` if this is the sole running instance.
         /// - Returns `None` if another instance is already running, after notifying the
-        ///   existing instance's hidden tray host window (`WM_APP_SHOW_EXISTING`) so it
+        ///   existing instance's hidden tray host window (`WM_APP_SHOW_EXISTING_MSG`) so it
         ///   immediately restores and focuses its window without creating a duplicate tray icon.
         pub fn acquire_or_wake_existing() -> Option<Self> {
             Self::acquire_named(SINGLE_INSTANCE_MUTEX_NAME, true)
@@ -355,7 +487,8 @@ mod platform_impl {
     }
 
     /// Finds the existing instance's hidden tray host window (`SystemBudgeterTrayWindow` /
-    /// `SystemBudgeterTrayHost`) and posts `WM_APP_SHOW_EXISTING` to restore & focus its UI.
+    /// `SystemBudgeterTrayHost`), grants foreground permission, and posts `WM_APP_SHOW_EXISTING_MSG`
+    /// to restore & focus its UI immediately.
     fn wake_existing_instance() -> bool {
         let class_w = to_wide_null(TRAY_CLASS_NAME);
         let title_w = to_wide_null(TRAY_WINDOW_TITLE);
@@ -366,7 +499,14 @@ mod platform_impl {
             // SAFETY: Both strings are null-terminated UTF-16; `PostMessageW` is asynchronous.
             let hwnd = unsafe { FindWindowW(class_w.as_ptr(), title_w.as_ptr()) };
             if !hwnd.is_null() {
-                return unsafe { PostMessageW(hwnd, WM_APP_SHOW_EXISTING, 0, 0) != 0 };
+                let mut target_pid: u32 = 0;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, &mut target_pid);
+                    if target_pid != 0 {
+                        let _ = AllowSetForegroundWindow(target_pid);
+                    }
+                    return PostMessageW(hwnd, WM_APP_SHOW_EXISTING_MSG, 0, 0) != 0;
+                }
             }
             if attempt < 4 {
                 thread::sleep(Duration::from_millis(50));
@@ -466,10 +606,147 @@ mod platform_impl {
         }
     }
 
+    struct EnumMainWindowContext {
+        current_pid: u32,
+        tray_hwnd: isize,
+        best_hwnd: HWND,
+        best_score: u8,
+    }
+
+    fn read_window_text(hwnd: HWND) -> String {
+        // SAFETY: `GetWindowTextLengthW` / `GetWindowTextW` read into our owned buffer.
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..copied as usize])
+        }
+    }
+
+    fn read_window_class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: `GetClassNameW` writes at most `buf.len()` UTF-16 code units.
+        let copied = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if copied <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..copied as usize])
+    }
+
+    unsafe extern "system" fn enum_main_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut EnumMainWindowContext);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.current_pid || hwnd as isize == ctx.tray_hwnd {
+            return TRUE;
+        }
+
+        let has_owner = !GetWindow(hwnd, GW_OWNER).is_null();
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
+        let title = read_window_text(hwnd);
+        let class_name = read_window_class(hwnd);
+
+        let candidate = WindowCandidate {
+            hwnd: hwnd as isize,
+            pid,
+            has_owner,
+            is_tool_window,
+            title: &title,
+            class_name: &class_name,
+        };
+
+        if let Some(score) = score_main_app_window(&candidate, ctx.current_pid, ctx.tray_hwnd) {
+            if score > ctx.best_score {
+                ctx.best_score = score;
+                ctx.best_hwnd = hwnd;
+                if score >= 100 {
+                    return FALSE;
+                }
+            }
+        }
+        TRUE
+    }
+
+    /// Locates the main `eframe`/`winit` top-level `HWND` belonging to this process, even when
+    /// it is hidden (`SW_HIDE` / `--minimized`) and not visible in the taskbar.
+    fn find_main_app_hwnd(tray_hwnd: HWND) -> HWND {
+        let current_pid = unsafe { GetCurrentProcessId() };
+        let mut ctx = EnumMainWindowContext {
+            current_pid,
+            tray_hwnd: tray_hwnd as isize,
+            best_hwnd: ptr::null_mut(),
+            best_score: 0,
+        };
+        // SAFETY: `ctx` lives for the entire synchronous `EnumWindows` callback duration.
+        unsafe {
+            EnumWindows(
+                Some(enum_main_window_proc),
+                (&mut ctx as *mut EnumMainWindowContext) as LPARAM,
+            );
+        }
+        ctx.best_hwnd
+    }
+
+    /// Directly restores, shows, raises, and invalidates the native Win32 main application window
+    /// from any thread without risking cross-thread deadlocks.
+    ///
+    /// Crucial on Windows because `eframe`/`winit` hides to tray via `ShowWindow(SW_HIDE)`, which
+    /// stops Windows from dispatching `WM_PAINT` — so `egui::Context::request_repaint()` alone
+    /// never wakes `App::update()`. Calling `ShowWindowAsync` + `InvalidateRect` restores `WS_VISIBLE`
+    /// and immediately triggers `WM_PAINT` -> `RedrawRequested` -> `App::update()`.
+    unsafe fn wake_and_show_main_window(main_hwnd: HWND) {
+        if main_hwnd.is_null() || IsWindow(main_hwnd) == 0 {
+            return;
+        }
+
+        let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+
+        if IsIconic(main_hwnd) != 0 {
+            ShowWindowAsync(main_hwnd, SW_RESTORE);
+        } else {
+            ShowWindowAsync(main_hwnd, SW_SHOWNORMAL);
+        }
+
+        // Briefly toggle TOPMOST -> NOTOPMOST asynchronously so Windows reliably lifts the
+        // restored window above other foreground windows without leaving it pinned on top.
+        let pos_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
+        SetWindowPos(main_hwnd, HWND_TOPMOST, 0, 0, 0, 0, pos_flags);
+        SetWindowPos(main_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, pos_flags);
+        BringWindowToTop(main_hwnd);
+        SetForegroundWindow(main_hwnd);
+        InvalidateRect(main_hwnd, ptr::null(), FALSE);
+    }
+
+    /// Ensures a hidden or minimized main application window wakes its `winit` event loop and
+    /// receives `WM_CLOSE` so "Quit & Restore" from the tray exits immediately.
+    unsafe fn wake_and_close_main_window(main_hwnd: HWND) {
+        if main_hwnd.is_null() || IsWindow(main_hwnd) == 0 {
+            return;
+        }
+
+        if IsIconic(main_hwnd) != 0 {
+            ShowWindowAsync(main_hwnd, SW_RESTORE);
+        } else if IsWindowVisible(main_hwnd) == 0 {
+            ShowWindowAsync(main_hwnd, SW_SHOWNOACTIVATE);
+        }
+        InvalidateRect(main_hwnd, ptr::null(), FALSE);
+        PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
+    }
+
     struct TrayShared {
         egui_ctx: Mutex<Option<eframe::egui::Context>>,
         status: Mutex<TrayStatusUpdate>,
         hwnd: AtomicIsize,
+        main_hwnd: AtomicIsize,
+        show_requested: AtomicBool,
+        force_quit: AtomicBool,
         shutdown_requested: AtomicBool,
     }
 
@@ -480,6 +757,53 @@ mod platform_impl {
                     ctx.request_repaint();
                 }
             }
+        }
+
+        fn register_main_hwnd(&self, hwnd: isize) {
+            if hwnd != 0 {
+                self.main_hwnd.store(hwnd, Ordering::Release);
+            }
+        }
+
+        fn resolve_main_hwnd(&self, tray_hwnd_hint: HWND) -> HWND {
+            let cached = self.main_hwnd.load(Ordering::Acquire) as HWND;
+            if !cached.is_null() && unsafe { IsWindow(cached) != 0 } {
+                return cached;
+            }
+            let tray_hwnd = if !tray_hwnd_hint.is_null() {
+                tray_hwnd_hint
+            } else {
+                self.hwnd.load(Ordering::Acquire) as HWND
+            };
+            let found = find_main_app_hwnd(tray_hwnd);
+            if !found.is_null() {
+                self.main_hwnd.store(found as isize, Ordering::Release);
+            }
+            found
+        }
+
+        fn wake_main_window_for_show(&self, tray_hwnd_hint: HWND) {
+            self.show_requested.store(true, Ordering::SeqCst);
+            let main_hwnd = self.resolve_main_hwnd(tray_hwnd_hint);
+            if !main_hwnd.is_null() {
+                // SAFETY: `main_hwnd` is validated via `IsWindow` inside `wake_and_show_main_window`.
+                unsafe {
+                    wake_and_show_main_window(main_hwnd);
+                }
+            }
+            self.wake_egui();
+        }
+
+        fn wake_main_window_for_quit(&self, tray_hwnd_hint: HWND) {
+            self.force_quit.store(true, Ordering::SeqCst);
+            let main_hwnd = self.resolve_main_hwnd(tray_hwnd_hint);
+            if !main_hwnd.is_null() {
+                // SAFETY: `main_hwnd` is validated via `IsWindow` inside `wake_and_close_main_window`.
+                unsafe {
+                    wake_and_close_main_window(main_hwnd);
+                }
+            }
+            self.wake_egui();
         }
 
         fn current_tooltip(&self) -> String {
@@ -504,7 +828,7 @@ mod platform_impl {
             nid.hWnd = hwnd;
             nid.uID = TRAY_ICON_ID;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAY_ICON;
+            nid.uCallbackMessage = WM_TRAY_ICON_MSG;
             nid.hIcon = self.hicon;
             write_tip_utf16(&mut nid.szTip, tooltip);
             nid
@@ -577,9 +901,22 @@ mod platform_impl {
             }
         }
 
-        fn emit_command(&self, cmd: TrayCommand) {
-            let _ = self.cmd_tx.send(cmd);
-            self.shared.wake_egui();
+        fn emit_command(&self, tray_hwnd: HWND, cmd: TrayCommand) {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    let _ = self.cmd_tx.send(cmd);
+                    self.shared.wake_main_window_for_show(tray_hwnd);
+                }
+                TrayCommand::Quit => {
+                    self.shared.force_quit.store(true, Ordering::SeqCst);
+                    let _ = self.cmd_tx.send(cmd);
+                    self.shared.wake_main_window_for_quit(tray_hwnd);
+                }
+                TrayCommand::ToggleEnforcement | TrayCommand::RestoreAll => {
+                    let _ = self.cmd_tx.send(cmd);
+                    self.shared.wake_egui();
+                }
+            }
         }
 
         fn show_context_menu(&self, hwnd: HWND) {
@@ -607,16 +944,11 @@ mod platform_impl {
                     return;
                 }
 
-                AppendMenuW(hmenu, MF_STRING, IDM_OPEN, open_label.as_ptr());
-                AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    IDM_TOGGLE_ENFORCEMENT,
-                    toggle_label.as_ptr(),
-                );
-                AppendMenuW(hmenu, MF_STRING, IDM_RESTORE_ALL, restore_label.as_ptr());
+                AppendMenuW(hmenu, MF_STRING, ID_MENU_OPEN, open_label.as_ptr());
+                AppendMenuW(hmenu, MF_STRING, ID_MENU_TOGGLE, toggle_label.as_ptr());
+                AppendMenuW(hmenu, MF_STRING, ID_MENU_RESTORE, restore_label.as_ptr());
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-                AppendMenuW(hmenu, MF_STRING, IDM_QUIT, quit_label.as_ptr());
+                AppendMenuW(hmenu, MF_STRING, ID_MENU_QUIT, quit_label.as_ptr());
 
                 let mut pt = POINT { x: 0, y: 0 };
                 let _ = GetCursorPos(&mut pt);
@@ -639,12 +971,8 @@ mod platform_impl {
                 PostMessageW(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(hmenu);
 
-                match selected as usize {
-                    IDM_OPEN => self.emit_command(TrayCommand::ShowWindow),
-                    IDM_TOGGLE_ENFORCEMENT => self.emit_command(TrayCommand::ToggleEnforcement),
-                    IDM_RESTORE_ALL => self.emit_command(TrayCommand::RestoreAll),
-                    IDM_QUIT => self.emit_command(TrayCommand::Quit),
-                    _ => {}
+                if let Some(cmd) = classify_menu_selection(selected as usize) {
+                    self.emit_command(hwnd, cmd);
                 }
             }
         }
@@ -676,28 +1004,24 @@ mod platform_impl {
         }
 
         match msg {
-            WM_TRAY_ICON => {
+            WM_TRAY_ICON_MSG => {
                 let event = (lparam as u32) & 0xFFFF;
-                match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                        state.emit_command(TrayCommand::ShowWindow);
+                match classify_tray_icon_event(event) {
+                    Some(TrayIconCallbackAction::ShowWindow) => {
+                        state.emit_command(hwnd, TrayCommand::ShowWindow);
                     }
-                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    Some(TrayIconCallbackAction::OpenContextMenu) => {
                         state.show_context_menu(hwnd);
                     }
-                    _ => {}
+                    None => {}
                 }
                 0
             }
-            WM_TRAY_UPDATE_TIP => {
+            WM_TRAY_UPDATE_TIP_MSG => {
                 state.update_tooltip(hwnd);
                 0
             }
-            WM_APP_SHOW_EXISTING => {
-                state.emit_command(TrayCommand::ShowWindow);
-                0
-            }
-            WM_TRAY_SHUTDOWN | WM_CLOSE => {
+            WM_TRAY_SHUTDOWN_MSG | WM_CLOSE => {
                 state.remove_icon(hwnd);
                 DestroyWindow(hwnd);
                 0
@@ -714,29 +1038,115 @@ mod platform_impl {
                 PostQuitMessage(0);
                 0
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                if let Some(cmd) = classify_tray_app_message(msg) {
+                    state.emit_command(hwnd, cmd);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 
-    /// Thread-safe handle used by the UI and background watchdog to wake the GUI and update
-    /// the Windows System Tray tooltip/menu status.
+    /// Thread-safe handle used by the UI and background watchdog to wake the GUI, register the
+    /// native main window `HWND`, and update the Windows System Tray tooltip/menu status.
     #[derive(Clone)]
     pub struct TrayHandle {
         shared: Arc<TrayShared>,
     }
 
     impl TrayHandle {
-        /// Registers the `egui::Context` so tray clicks and second-instance launches immediately
-        /// wake `eframe::App::update`.
+        /// Registers the `egui::Context` so tray clicks and background actions wake `App::update`.
         pub fn set_egui_context(&self, ctx: eframe::egui::Context) {
             if let Ok(mut guard) = self.shared.egui_ctx.lock() {
                 *guard = Some(ctx);
             }
         }
 
+        /// Registers the native main application window `HWND` for direct Win32 restore/focus/quit.
+        pub fn register_main_hwnd(&self, hwnd: isize) {
+            self.shared.register_main_hwnd(hwnd);
+        }
+
+        /// Locates the main `eframe`/`winit` window on the current UI thread (falling back to
+        /// process-wide `EnumWindows`) and caches its `HWND`.
+        pub fn capture_main_hwnd(&self) -> isize {
+            let tray_hwnd = self.shared.hwnd.load(Ordering::Acquire);
+            let current_pid = unsafe { GetCurrentProcessId() };
+            let mut ctx = EnumMainWindowContext {
+                current_pid,
+                tray_hwnd,
+                best_hwnd: ptr::null_mut(),
+                best_score: 0,
+            };
+
+            // Fast path: check top-level windows owned by the calling UI thread first.
+            unsafe {
+                EnumThreadWindows(
+                    GetCurrentThreadId(),
+                    Some(enum_main_window_proc),
+                    (&mut ctx as *mut EnumMainWindowContext) as LPARAM,
+                );
+            }
+
+            let found = if !ctx.best_hwnd.is_null() {
+                ctx.best_hwnd
+            } else {
+                find_main_app_hwnd(tray_hwnd as HWND)
+            };
+
+            if !found.is_null() {
+                let raw = found as isize;
+                self.register_main_hwnd(raw);
+                raw
+            } else {
+                0
+            }
+        }
+
+        /// Returns the cached native main window `HWND` (`0` if not yet captured).
+        pub fn main_hwnd(&self) -> isize {
+            self.shared.main_hwnd.load(Ordering::Acquire)
+        }
+
+        /// Marks a pending window-show request for `SystemBudgeterApp::update()`.
+        pub fn request_show(&self) {
+            self.shared.show_requested.store(true, Ordering::SeqCst);
+        }
+
+        /// Atomically consumes any pending window-show request.
+        pub fn take_show_requested(&self) -> bool {
+            self.shared.show_requested.swap(false, Ordering::AcqRel)
+        }
+
+        /// Marks that a full application quit ("Quit & Restore") was requested.
+        pub fn request_force_quit(&self) {
+            self.shared.force_quit.store(true, Ordering::SeqCst);
+        }
+
+        /// Returns `true` if a full application quit has been requested.
+        pub fn is_force_quit_requested(&self) -> bool {
+            self.shared.force_quit.load(Ordering::Acquire)
+        }
+
+        /// Requests an `egui` repaint if the context has been registered.
+        pub fn wake_egui(&self) {
+            self.shared.wake_egui();
+        }
+
+        /// Directly restores/focuses the main Win32 window and wakes `egui`.
+        pub fn wake_main_window_for_show(&self) {
+            self.shared.wake_main_window_for_show(ptr::null_mut());
+        }
+
+        /// Wakes a hidden/minimized main Win32 window and posts `WM_CLOSE` so `eframe` exits cleanly.
+        pub fn wake_main_window_for_quit(&self) {
+            self.shared.wake_main_window_for_quit(ptr::null_mut());
+        }
+
         /// Updates the live tray tooltip and dynamic Engage/Pause menu label.
         ///
-        /// Only posts `WM_TRAY_UPDATE_TIP` (`NIM_MODIFY` with `NIF_TIP`) when the rendered
+        /// Only posts `WM_TRAY_UPDATE_TIP_MSG` (`NIM_MODIFY` with `NIF_TIP`) when the rendered
         /// tooltip string actually changes — never triggers `NIM_ADD`.
         pub fn update_status(&self, status: TrayStatusUpdate) {
             let tooltip_changed = if let Ok(mut guard) = self.shared.status.lock() {
@@ -757,7 +1167,7 @@ mod platform_impl {
                 if hwnd_raw != 0 {
                     // SAFETY: `hwnd_raw` is a live tray host window posted asynchronously via `PostMessageW`.
                     unsafe {
-                        PostMessageW(hwnd_raw as HWND, WM_TRAY_UPDATE_TIP, 0, 0);
+                        PostMessageW(hwnd_raw as HWND, WM_TRAY_UPDATE_TIP_MSG, 0, 0);
                     }
                 }
             }
@@ -789,6 +1199,9 @@ mod platform_impl {
                 egui_ctx: Mutex::new(None),
                 status: Mutex::new(initial_status),
                 hwnd: AtomicIsize::new(0),
+                main_hwnd: AtomicIsize::new(0),
+                show_requested: AtomicBool::new(false),
+                force_quit: AtomicBool::new(false),
                 shutdown_requested: AtomicBool::new(false),
             });
 
@@ -827,7 +1240,7 @@ mod platform_impl {
             if hwnd_raw != 0 {
                 // SAFETY: Signals the tray thread to remove the icon, destroy the window, and quit.
                 unsafe {
-                    PostMessageW(hwnd_raw as HWND, WM_TRAY_SHUTDOWN, 0, 0);
+                    PostMessageW(hwnd_raw as HWND, WM_TRAY_SHUTDOWN_MSG, 0, 0);
                 }
             }
             if let Some(join) = self.thread.take() {
@@ -911,7 +1324,7 @@ mod platform_impl {
             // through Windows UIPI so elevated instances still receive them from standard-user processes.
             let _ = ChangeWindowMessageFilterEx(
                 hwnd,
-                WM_APP_SHOW_EXISTING,
+                WM_APP_SHOW_EXISTING_MSG,
                 MSGFLT_ALLOW,
                 ptr::null_mut(),
             );
@@ -963,6 +1376,7 @@ mod platform_impl {
 
 #[cfg(not(windows))]
 mod platform_impl {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
 
     use crate::platform::{TrayCommand, TrayStatusUpdate};
@@ -984,9 +1398,12 @@ mod platform_impl {
     struct StubShared {
         egui_ctx: Mutex<Option<eframe::egui::Context>>,
         status: Mutex<TrayStatusUpdate>,
+        main_hwnd: AtomicIsize,
+        show_requested: AtomicBool,
+        force_quit: AtomicBool,
     }
 
-    /// Cross-platform no-op handle matching the Windows `TrayHandle` API so Linux builds & tests cleanly.
+    /// Cross-platform handle matching the Windows `TrayHandle` API so Linux builds & tests cleanly.
     #[derive(Clone)]
     pub struct TrayHandle {
         shared: Arc<StubShared>,
@@ -997,6 +1414,54 @@ mod platform_impl {
             if let Ok(mut guard) = self.shared.egui_ctx.lock() {
                 *guard = Some(ctx);
             }
+        }
+
+        pub fn register_main_hwnd(&self, hwnd: isize) {
+            if hwnd != 0 {
+                self.shared.main_hwnd.store(hwnd, Ordering::Release);
+            }
+        }
+
+        pub fn capture_main_hwnd(&self) -> isize {
+            self.shared.main_hwnd.load(Ordering::Acquire)
+        }
+
+        pub fn main_hwnd(&self) -> isize {
+            self.shared.main_hwnd.load(Ordering::Acquire)
+        }
+
+        pub fn request_show(&self) {
+            self.shared.show_requested.store(true, Ordering::SeqCst);
+        }
+
+        pub fn take_show_requested(&self) -> bool {
+            self.shared.show_requested.swap(false, Ordering::AcqRel)
+        }
+
+        pub fn request_force_quit(&self) {
+            self.shared.force_quit.store(true, Ordering::SeqCst);
+        }
+
+        pub fn is_force_quit_requested(&self) -> bool {
+            self.shared.force_quit.load(Ordering::Acquire)
+        }
+
+        pub fn wake_egui(&self) {
+            if let Ok(guard) = self.shared.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        pub fn wake_main_window_for_show(&self) {
+            self.request_show();
+            self.wake_egui();
+        }
+
+        pub fn wake_main_window_for_quit(&self) {
+            self.request_force_quit();
+            self.wake_egui();
         }
 
         pub fn update_status(&self, status: TrayStatusUpdate) {
@@ -1024,6 +1489,9 @@ mod platform_impl {
             let shared = Arc::new(StubShared {
                 egui_ctx: Mutex::new(None),
                 status: Mutex::new(initial_status),
+                main_hwnd: AtomicIsize::new(0),
+                show_requested: AtomicBool::new(false),
+                force_quit: AtomicBool::new(false),
             });
             let handle = TrayHandle {
                 shared: Arc::clone(&shared),
@@ -1339,5 +1807,230 @@ mod tests {
                 "acquisition after dropping first guard should succeed cleanly"
             );
         }
+    }
+
+    #[test]
+    fn tray_command_dispatch_covers_clicks_keyboard_menu_and_second_instance() {
+        // Left-click, double-click, and keyboard activation all open/restore the window.
+        assert_eq!(
+            classify_tray_icon_event(TRAY_EVENT_LBUTTONUP),
+            Some(TrayIconCallbackAction::ShowWindow)
+        );
+        assert_eq!(
+            classify_tray_icon_event(TRAY_EVENT_LBUTTONDBLCLK),
+            Some(TrayIconCallbackAction::ShowWindow)
+        );
+        assert_eq!(
+            classify_tray_icon_event(TRAY_EVENT_NIN_SELECT),
+            Some(TrayIconCallbackAction::ShowWindow)
+        );
+        assert_eq!(
+            classify_tray_icon_event(TRAY_EVENT_NIN_KEYSELECT),
+            Some(TrayIconCallbackAction::ShowWindow)
+        );
+
+        // Right-click & context menu open the native Win32 popup menu.
+        assert_eq!(
+            classify_tray_icon_event(TRAY_EVENT_RBUTTONUP),
+            Some(TrayIconCallbackAction::OpenContextMenu)
+        );
+        assert_eq!(
+            classify_tray_icon_event(TRAY_EVENT_CONTEXTMENU),
+            Some(TrayIconCallbackAction::OpenContextMenu)
+        );
+        assert_eq!(classify_tray_icon_event(0x0200), None); // WM_MOUSEMOVE ignored
+
+        // Popup menu command IDs map cleanly to TrayCommand variants.
+        assert_eq!(
+            classify_menu_selection(ID_MENU_OPEN),
+            Some(TrayCommand::ShowWindow)
+        );
+        assert_eq!(
+            classify_menu_selection(ID_MENU_TOGGLE),
+            Some(TrayCommand::ToggleEnforcement)
+        );
+        assert_eq!(
+            classify_menu_selection(ID_MENU_RESTORE),
+            Some(TrayCommand::RestoreAll)
+        );
+        assert_eq!(
+            classify_menu_selection(ID_MENU_QUIT),
+            Some(TrayCommand::Quit)
+        );
+        assert_eq!(classify_menu_selection(0), None);
+        assert_eq!(classify_menu_selection(9999), None);
+
+        // Second-instance wakeup message maps to ShowWindow.
+        assert_eq!(
+            classify_tray_app_message(WM_APP_SHOW_EXISTING_MSG),
+            Some(TrayCommand::ShowWindow)
+        );
+        assert_eq!(classify_tray_app_message(WM_TRAY_UPDATE_TIP_MSG), None);
+    }
+
+    #[test]
+    fn tray_handle_atomic_show_force_quit_and_main_hwnd_handoff() {
+        let (mut controller, _rx, handle) = TrayController::spawn();
+        let peer_handle = controller.handle();
+
+        assert_eq!(handle.main_hwnd(), 0);
+        handle.register_main_hwnd(0x1234_5678);
+        assert_eq!(peer_handle.main_hwnd(), 0x1234_5678);
+
+        // Registering 0 must not wipe an already-registered HWND.
+        handle.register_main_hwnd(0);
+        assert_eq!(handle.main_hwnd(), 0x1234_5678);
+
+        // show_requested is consume-once across cloned handles.
+        assert!(!peer_handle.take_show_requested());
+        handle.request_show();
+        assert!(peer_handle.take_show_requested());
+        assert!(!peer_handle.take_show_requested());
+
+        // wake_main_window_for_show also arms show_requested.
+        handle.wake_main_window_for_show();
+        assert!(peer_handle.take_show_requested());
+
+        // force_quit is sticky across clones once triggered.
+        assert!(!peer_handle.is_force_quit_requested());
+        handle.request_force_quit();
+        assert!(peer_handle.is_force_quit_requested());
+        assert!(handle.is_force_quit_requested());
+
+        controller.shutdown();
+    }
+
+    #[test]
+    fn find_main_app_hwnd_scoring_matches_title_pid_and_rejects_tray_or_helpers() {
+        const MY_PID: u32 = 4242;
+        const OTHER_PID: u32 = 9999;
+        const TRAY_HWND: isize = 0x1000;
+
+        let candidates = [
+            // Another process with the same title -> must be rejected.
+            WindowCandidate {
+                hwnd: 0x2000,
+                pid: OTHER_PID,
+                has_owner: false,
+                is_tool_window: false,
+                title: APP_NAME,
+                class_name: "Window Class",
+            },
+            // Our own hidden tray host window -> must be rejected.
+            WindowCandidate {
+                hwnd: TRAY_HWND,
+                pid: MY_PID,
+                has_owner: false,
+                is_tool_window: false,
+                title: TRAY_WINDOW_TITLE,
+                class_name: TRAY_CLASS_NAME,
+            },
+            // Tray host matched by class/title even when tray_hwnd hint is 0 -> rejected.
+            WindowCandidate {
+                hwnd: 0x2001,
+                pid: MY_PID,
+                has_owner: false,
+                is_tool_window: false,
+                title: TRAY_WINDOW_TITLE,
+                class_name: TRAY_CLASS_NAME,
+            },
+            // winit internal thread event target -> rejected.
+            WindowCandidate {
+                hwnd: 0x2002,
+                pid: MY_PID,
+                has_owner: false,
+                is_tool_window: false,
+                title: "",
+                class_name: "Winit Thread Event Target",
+            },
+            // Owned modal/dialog -> rejected.
+            WindowCandidate {
+                hwnd: 0x2003,
+                pid: MY_PID,
+                has_owner: true,
+                is_tool_window: false,
+                title: APP_NAME,
+                class_name: "Window Class",
+            },
+            // Tool window -> rejected.
+            WindowCandidate {
+                hwnd: 0x2004,
+                pid: MY_PID,
+                has_owner: false,
+                is_tool_window: true,
+                title: APP_NAME,
+                class_name: "Window Class",
+            },
+            // Generic winit window (fallback score 50).
+            WindowCandidate {
+                hwnd: 0x3000,
+                pid: MY_PID,
+                has_owner: false,
+                is_tool_window: false,
+                title: "",
+                class_name: "Window Class",
+            },
+            // Real main System Budgeter window (even when SW_HIDE / --minimized) -> wins with 100.
+            WindowCandidate {
+                hwnd: 0x4000,
+                pid: MY_PID,
+                has_owner: false,
+                is_tool_window: false,
+                title: APP_NAME,
+                class_name: "Window Class",
+            },
+        ];
+
+        assert_eq!(
+            score_main_app_window(&candidates[0], MY_PID, TRAY_HWND),
+            None
+        );
+        assert_eq!(
+            score_main_app_window(&candidates[1], MY_PID, TRAY_HWND),
+            None
+        );
+        assert_eq!(score_main_app_window(&candidates[2], MY_PID, 0), None);
+        assert_eq!(
+            score_main_app_window(&candidates[3], MY_PID, TRAY_HWND),
+            None
+        );
+        assert_eq!(
+            score_main_app_window(&candidates[4], MY_PID, TRAY_HWND),
+            None
+        );
+        assert_eq!(
+            score_main_app_window(&candidates[5], MY_PID, TRAY_HWND),
+            None
+        );
+        assert_eq!(
+            score_main_app_window(&candidates[6], MY_PID, TRAY_HWND),
+            Some(50)
+        );
+        assert_eq!(
+            score_main_app_window(&candidates[7], MY_PID, TRAY_HWND),
+            Some(100)
+        );
+
+        assert_eq!(
+            select_best_main_app_hwnd(&candidates, MY_PID, TRAY_HWND),
+            Some(0x4000)
+        );
+
+        // Partial title match ("System Budgeter — Demo") beats generic winit class fallback.
+        let partial = [
+            candidates[6].clone(),
+            WindowCandidate {
+                hwnd: 0x5000,
+                pid: MY_PID,
+                has_owner: false,
+                is_tool_window: false,
+                title: "System Budgeter — Demo",
+                class_name: "Window Class",
+            },
+        ];
+        assert_eq!(
+            select_best_main_app_hwnd(&partial, MY_PID, TRAY_HWND),
+            Some(0x5000)
+        );
     }
 }

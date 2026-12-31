@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="96" height="96" alt="System Budgeter Logo" />
 </p>
 
-<h1 align="center">System Budgeter v2.1.1</h1>
+<h1 align="center">System Budgeter v2.2.0</h1>
 
 <p align="center">
   <strong>Lightweight, anti-cheat-safe Windows CPU Set Setter, Background Core Manager &amp; RAM/CPU Resource Budgeter for competitive gaming.</strong>
@@ -14,7 +14,7 @@ System Budgeter *(formerly CoreAlloc)* combines **CPU Set Setter-style core cont
 
 ## Download for Windows (No Coding Required)
 
-1. Go to the [**Latest Release (System Budgeter v2.1.1)**](https://github.com/dioxide-bot/system-budgeter/releases/latest).
+1. Go to the [**Latest Release (System Budgeter v2.2.0)**](https://github.com/dioxide-bot/system-budgeter/releases/latest).
 2. Download either:
    - [**`SystemBudgeter-Windows-x64.exe`**](https://github.com/dioxide-bot/system-budgeter/releases/latest/download/SystemBudgeter-Windows-x64.exe) — Standalone single-file portable Windows x64 executable with the embedded System Budgeter app icon (no installer required).
    - [**`SystemBudgeter-Windows-x64-Portable.zip`**](https://github.com/dioxide-bot/system-budgeter/releases/latest/download/SystemBudgeter-Windows-x64-Portable.zip) — Portable archive containing `SystemBudgeter.exe`, `README.md`, and `LICENSE`.
@@ -27,26 +27,19 @@ System Budgeter *(formerly CoreAlloc)* combines **CPU Set Setter-style core cont
 
 ---
 
-## What's New in System Budgeter v2.1.1
+## What's New in System Budgeter v2.2.0
 
-### Duplicate Tray Icon Fix & Single-Instance Enforcement
-- **Windows Single-Instance Guard:** Uses a named per-session mutex (`Local\SystemBudgeter_SingleInstance_Mutex`) so re-launching System Budgeter while it is minimized to the System Tray brings the existing window forward (including across elevation boundaries via UIPI `ChangeWindowMessageFilterEx`) instead of creating a duplicate tray icon.
-- **Strictly `NIM_MODIFY` on Preset/Status Updates:** A deterministic `TrayIconMachine` state machine guarantees `Shell_NotifyIconW(NIM_ADD)` runs at most once per process; switching presets/profiles only sends `NIM_MODIFY` (`NIF_TIP`) when tooltip text actually changes.
-- **Clean Explorer Recovery & Zero Ghost Icons:** Deduplicates `TaskbarCreated` recovery (`NIM_DELETE` before `NIM_ADD`, guarding `TaskbarCreated != 0`) and guarantees `NIM_DELETE` on exit, `WM_ENDSESSION`, and Win32 console/logoff signals.
+### CPU Set Setter-Style Vertical Checkbox Core Picker
+- **Clean Vertical Multi-Column Checkbox List:** Replaced boxed core tiles with crisp 24px checkbox rows (`P-Core 0 T0`, `P-Core 0 T1`, ..., `E-Core 4`, ... on Intel Hybrid CPUs; per-CCD columns on AMD Dual-CCD; clean multi-column splits for standard CPUs up to 64+ threads) with custom vector checkmarks, blue hover/focus outlines, live per-core hover tooltips, and `Mask type:` directly underneath.
+- **Click, Drag-to-Paint, & Keyboard Navigation:** Click individual checkboxes, hold-and-drag across rows/columns to toggle groups of cores smoothly, or use Arrow keys + Space/Enter—available both in the **CPU Cores** tab and inside the Dashboard's expandable inline **`Custom...`** pickers while keeping RAM/CPU sliders clearly visible.
 
-### Rebrand & Unified Minimalist Logo (v2.1.0)
-- **New Name & Identity:** Rebranded from CoreAlloc to **System Budgeter**, with seamless automatic migration of existing legacy CoreAlloc profiles and automatic cleanup of legacy `CoreAlloc` startup registry entries.
-- **Crisp Unified Logo Everywhere:** A minimalist dark-obsidian tile with 3 colored resource-budget bars (`#FF4655` Game, `#1DB954` Media, `#5865F2` Comms + `#38BDF8` status indicator) embedded natively in:
-  - The Windows `.exe` file icon (`assets/icon.ico`, multi-resolution `16×16` through `256×256`),
-  - The native window titlebar and Windows taskbar,
-  - The Windows System Tray icon, and
-  - The in-app top navigation bar.
+### Instant System Tray Reopen & Hidden-Window Controls Fix
+- **Reliable Reopen From System Tray:** Fixed the Windows `eframe`/`winit` hidden-window wakeup issue where minimizing/hiding to the tray (`SW_HIDE`) or starting with `--minimized` prevented `WM_PAINT` from waking the UI loop. Single-clicking or double-clicking the tray icon, selecting **Open System Budgeter**, or re-launching the `.exe` now directly restores and focuses the window via Win32 (`ShowWindowAsync`, topmost flash, `SetForegroundWindow`).
+- **Instant Background Tray Actions:** **Engage / Pause Budget**, **Restore All Masks**, and **Quit & Restore** are now executed directly by the background watchdog thread with zero hidden-window latency and guaranteed clean shutdown/restore even while minimized to the tray.
 
-### CPU Set Setter-Style Per-Core Selection & Persistent Process Rules
-- **Pick Exact Logical Cores for Any App or Game:** Choose named masks *or* click **`Custom...`** directly on the Dashboard's Target Game and Background App cards to expand an inline click-and-drag logical core picker (`C0..CN` with `P`/`E`, `CCD`, `SMT` tags, live per-core load bars, and quick buttons: `All`, `None`, `Even (no-SMT)`, `Odd`, `P-cores`, `E-cores`, `CCD0`, `CCD1`, `Invert`).
-- **Searchable Running Processes & Persistent Rules (**`CPU Cores`** Tab):** Browse and filter every running Windows process, tick exact logical cores, pick **CPU Set (Soft Hint)** or **Hard Affinity (Strict)** (games are strictly limited to safe `CPU Set` hints; kernel anti-cheat services are hard-blocked), and click **Apply Now** or **Save as Rule**.
-- **Automatic Enforcement on Launch:** Enabled persistent **Process Core Rules** are stored in your config and applied automatically once per newly spawned PID by the background watchdog—even while RAM/CPU budget enforcement is paused—just like CPU Set Setter.
-- **High-Contrast RAM & CPU Limiter Sliders:** Rebuilt slider visuals across Dashboard app cards and Profile settings with contrasting slate rails, accent-colored trailing fill bars, crisp circular handles, and responsive layout wrapping with zero clipping.
+### Previous Highlights (v2.1.x)
+- **Single-Instance Guard & Zero Duplicate Tray Icons (`v2.1.1`):** Per-session named mutex (`Local\SystemBudgeter_SingleInstance_Mutex`), deterministic `TrayIconMachine` (`NIM_ADD` at most once per process, `NIM_MODIFY` on status updates), deduplicated `TaskbarCreated` recovery, and guaranteed `NIM_DELETE` teardown.
+- **Unified Branding & Persistent Process Core Rules (`v2.1.0`):** Minimalist 3-bar System Budgeter logo (`assets/icon.ico`) embedded across `.exe`, window titlebar, taskbar, System Tray, and UI; searchable per-process core rules applied automatically once per newly spawned PID; and high-contrast RAM/CPU limiter sliders.
 
 ### Background & System Tray Mode
 - **Silent Minimize-to-Tray on Close** — Clicking the window close button (`X`) or **Hide to Tray** tucks System Budgeter silently into the Windows System Tray with **near-0% GUI CPU overhead** instead of terminating enforcement.
@@ -113,7 +106,7 @@ Instead of injecting into or tampering with Valorant, System Budgeter enforces s
 
 ```text
 +-----------------------------------------------------------------------------+
-|                    System Budgeter v2.1.1 Desktop UI                        |
+|                    System Budgeter v2.2.0 Desktop UI                        |
 |                 (Rust + eframe / egui, hides to System Tray)                |
 |  [Dashboard: RAM/CPU Bars]  [CPU Cores & Masks: Heatmap/Grid]  [Settings]   |
 +---------------------+---------------------------------+---------------------+

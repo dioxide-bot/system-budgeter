@@ -943,7 +943,8 @@ fn render_target_game_card(
                     .rounding(Rounding::same(6.0))
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 7.0;
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -1535,7 +1536,8 @@ fn render_background_app_card(
                     .rounding(Rounding::same(6.0))
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 7.0;
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -1894,15 +1896,14 @@ mod tests {
             game_custom_draft: vec![0, 1, 2, 3, 4, 5, 8],
             ..Default::default()
         };
-        state.open_app_custom_pickers.insert("spotify.exe".into());
-        state
-            .app_custom_drafts
-            .insert("spotify.exe".into(), vec![12, 13]);
+        let spotify_key = normalize_exe_name("Spotify.exe");
+        state.open_app_custom_pickers.insert(spotify_key.clone());
+        state.app_custom_drafts.insert(spotify_key, vec![12, 13]);
 
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
 
-        for width in [1200.0_f32, 760.0_f32] {
+        for width in [1200.0_f32, 760.0_f32, 480.0_f32] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
