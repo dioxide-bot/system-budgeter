@@ -316,8 +316,8 @@ impl eframe::App for SystemBudgeterApp {
                                 snap.os_name,
                                 snap.used_ram_gb(),
                                 snap.total_ram_gb(),
-                                snap.used_ram_pct(),
-                                snap.total_cpu_pct,
+                                widgets::sanitize_pct(snap.used_ram_pct()),
+                                widgets::sanitize_non_negative_f32(snap.total_cpu_pct),
                                 if tray_on_close { " (Tray Active)" } else { "" }
                             ))
                             .size(11.0)
@@ -401,7 +401,6 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) -> boo
     let mut hide_clicked = false;
     let is_elevated = engine.snapshot().is_elevated;
     let enforced = engine.is_enforcement_enabled();
-    let anti_cheat_safe = engine.active_profile().anti_cheat_safe_mode;
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
@@ -445,41 +444,20 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) -> boo
             engine.select_profile(selected_idx);
         }
 
-        // Anti-Cheat Safe Mode Shield Badge
-        if anti_cheat_safe {
-            widgets::status_pill(
-                ui,
-                "SHIELD: Anti-Cheat Safe",
-                theme::STATUS_OK,
-                Some(
-                    "Vanguard / EAC / BattlEye Safe Mode ACTIVE.\nZero DLL/memory injection, zero PROCESS_VM_READ/WRITE.\nKernel anti-cheat services are strictly hard-blocked; optional game CPU Sets use low-privilege hints only.",
-                ),
-            );
-        } else {
-            widgets::status_pill(
-                ui,
-                "Custom Game Boost Mode",
-                theme::ACCENT_AMBER,
-                Some(
-                    "Anti-Cheat Safe Mode is OFF for unprotected games. Vanguard/EAC/BattlEye services remain strictly blocked.",
-                ),
-            );
-        }
-
         // Admin Elevation Status Pill
         if is_elevated {
             widgets::status_pill(
                 ui,
                 "ADMIN",
                 theme::ACCENT_CYAN,
-                Some("Running with Administrator privileges — full CPU Sets, Job Object, Power Plan, and priority enforcement available."),
+                Some("Running with Administrator privileges — full CPU Sets, Hard Affinity, Job Object, Power Plan, and priority enforcement available."),
             );
         } else {
             widgets::status_pill(
                 ui,
                 "STANDARD USER",
                 theme::ACCENT_AMBER,
-                Some("Not elevated. Right-click SystemBudgeter.exe -> Run as Administrator for full Job Object CPU caps and Power Plan control."),
+                Some("Not elevated. Right-click SystemBudgeter.exe -> Run as Administrator for full Job Object CPU caps, Hard Affinity, and Power Plan control."),
             );
         }
 
@@ -544,7 +522,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) -> boo
                     .color(theme::TEXT_SECONDARY),
             )
             .on_hover_text(
-                "Automatically engage budget & core masks when the target game starts, and cleanly restore defaults when the game closes.",
+                "Automatically engage budget & core masks when the watched app launches, and cleanly restore defaults when it closes.",
             );
         });
     });

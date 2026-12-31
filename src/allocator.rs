@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use chrono::Utc;
 
 use crate::models::{
-    builtin_ccd_mask_id, format_core_indices_summary, normalize_exe_name, AppBudgetRule,
-    AppRuntimeStatus, AppSettings, AppStatusKind, CoreMask, CorePartition, CoreRestrictionMode,
-    CpuTopology, EnforcementLogEntry, LogSeverity, PriorityClass, ProcessCoreRule, ProcessInfo,
-    ResourceProfile, SystemSnapshot, MASK_ID_ALL_CORES, MASK_ID_BG_CORES, MASK_ID_E_CORES,
-    MASK_ID_GAME_CORES, MASK_ID_NO_SMT, MASK_ID_P_CORES,
+    builtin_ccd_mask_id, format_core_indices_summary, normalize_exe_name, sanitize_pct,
+    AppBudgetRule, AppRuntimeStatus, AppSettings, AppStatusKind, CoreMask, CorePartition,
+    CoreRestrictionMode, CpuTopology, EnforcementLogEntry, LogSeverity, PriorityClass,
+    ProcessCoreRule, ProcessInfo, ResourceProfile, SystemSnapshot, MASK_ID_ALL_CORES,
+    MASK_ID_BG_CORES, MASK_ID_E_CORES, MASK_ID_GAME_CORES, MASK_ID_NO_SMT, MASK_ID_P_CORES,
 };
 use crate::platform::{create_default_backend, PlatformBackend, TrayStatusUpdate};
 use crate::storage::{
@@ -20,108 +20,24 @@ const MAX_LOG_ENTRIES: usize = 250;
 const MIB: u64 = 1024 * 1024;
 const MIN_ENFORCED_RAM_BYTES: u64 = 64 * MIB;
 
-/// Kernel anti-cheat drivers and background anti-cheat services that System Budgeter MUST NEVER
-/// open handles to, budget, boost, or apply any CPU Set / Affinity mask to under any circumstances.
-pub const ANTI_CHEAT_SERVICE_EXES: &[&str] = &[
-    // Riot Vanguard services
-    "vgc",
-    "vgtray",
-    "riotclientservices",
-    "riotclientux",
-    "riotclientuxrender",
-    // Easy Anti-Cheat (EAC)
-    "easyanticheat",
-    "easyanticheat_eos",
-    "easyanticheat_x64",
-    "easyanticheat_x86",
-    // BattlEye
-    "beservice",
-    "bedaisy",
-    "battleye",
-    // FACEIT / ESEA
-    "faceit",
-    "faceitclient",
-    "faceitservice",
-    "eseaclient",
-    // PunkBuster / GameGuard / kernel anti-cheats
-    "pnkbstra",
-    "pnkbstrb",
-    "gamemon",
-    "gamemon64",
-    "xhunter1",
-    "mhyprot2",
-    "hoyokprotect",
-];
+/// Legacy constant retained empty for API compatibility — System Budgeter no longer imposes
+/// artificial process-name lockouts.
+pub const ANTI_CHEAT_SERVICE_EXES: &[&str] = &[];
 
-/// Processes protected by kernel-level anti-cheat drivers (anti-cheat services + protected games).
-/// Background budget rules and invasive priority/affinity boosts NEVER touch these processes.
-pub const ANTI_CHEAT_PROTECTED_EXES: &[&str] = &[
-    // Riot Vanguard & Valorant
-    "valorant-win64-shipping",
-    "valorant",
-    "vgc",
-    "vgtray",
-    "riotclientservices",
-    "riotclientux",
-    "riotclientuxrender",
-    // Easy Anti-Cheat (EAC)
-    "easyanticheat",
-    "easyanticheat_eos",
-    "easyanticheat_x64",
-    "easyanticheat_x86",
-    // BattlEye
-    "beservice",
-    "bedaisy",
-    "battleye",
-    // FACEIT / ESEA
-    "faceit",
-    "faceitclient",
-    "faceitservice",
-    "eseaclient",
-    // PunkBuster / GameGuard / kernel anti-cheats
-    "pnkbstra",
-    "pnkbstrb",
-    "gamemon",
-    "gamemon64",
-    "xhunter1",
-    "mhyprot2",
-    "hoyokprotect",
-];
+/// Legacy constant retained empty for API compatibility — System Budgeter no longer imposes
+/// artificial process-name lockouts.
+pub const ANTI_CHEAT_PROTECTED_EXES: &[&str] = &[];
 
-/// Returns `true` if `process_name` is a kernel anti-cheat driver or anti-cheat service.
-/// These processes are strictly hard-blocked from ALL System Budgeter operations (including CPU Sets).
-pub fn is_anti_cheat_service(process_name: &str) -> bool {
-    let norm = normalize_exe_name(process_name);
-    if norm.is_empty() {
-        return false;
-    }
-    ANTI_CHEAT_SERVICE_EXES.iter().any(|&svc| {
-        norm == svc
-            || norm.starts_with("easyanticheat")
-            || norm.starts_with("battleye")
-            || norm.starts_with("faceitservice")
-    })
+/// Legacy helper retained for API compatibility. Always returns `false` so users have full
+/// customization across all running processes (including Valorant and other games).
+pub fn is_anti_cheat_service(_process_name: &str) -> bool {
+    false
 }
 
-/// Returns `true` if any comma-separated executable in `exe_pattern` is a kernel anti-cheat service.
-fn is_any_anti_cheat_service(exe_pattern: &str) -> bool {
-    exe_pattern
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .any(is_anti_cheat_service)
-}
-
-/// Returns `true` if `process_name` matches a kernel anti-cheat service or anti-cheat protected game.
-pub fn is_anti_cheat_protected_process(process_name: &str) -> bool {
-    let norm = normalize_exe_name(process_name);
-    if norm.is_empty() {
-        return false;
-    }
-    is_anti_cheat_service(&norm)
-        || ANTI_CHEAT_PROTECTED_EXES
-            .iter()
-            .any(|&protected| norm == protected || norm.starts_with("valorant"))
+/// Legacy helper retained for API compatibility. Always returns `false` so users have full
+/// customization across all running processes (including Valorant and other games).
+pub fn is_anti_cheat_protected_process(_process_name: &str) -> bool {
+    false
 }
 
 /// Converts a percentage of total system RAM into an exact byte budget.
@@ -327,7 +243,7 @@ struct LastGameMaskKey {
     core_mode: CoreRestrictionMode,
 }
 
-/// Core state machine coordinating profile budgets, CPU Set / Affinity masks, anti-cheat guards,
+/// Core state machine coordinating profile budgets, CPU Set / Affinity masks,
 /// auto-activation, OS enforcement calls, telemetry aggregation, and guaranteed restoration on exit.
 pub struct AllocatorEngine {
     backend: Box<dyn PlatformBackend>,
@@ -348,7 +264,6 @@ pub struct AllocatorEngine {
     last_enforced: HashMap<String, LastEnforcedKey>,
     last_game_mask: Option<LastGameMaskKey>,
     applied_process_rule_pids: HashMap<u32, (String, Vec<usize>, CoreRestrictionMode)>,
-    boosted_game_pids: HashSet<u32>,
     dirty_needs_restore: bool,
 }
 
@@ -423,7 +338,7 @@ impl AllocatorEngine {
         let mut clean_rules = Vec::new();
         for mut rule in process_core_rules {
             let trimmed = rule.exe_name.trim().to_string();
-            if trimmed.is_empty() || is_any_anti_cheat_service(&trimmed) {
+            if trimmed.is_empty() {
                 continue;
             }
             rule.exe_name = trimmed;
@@ -458,7 +373,6 @@ impl AllocatorEngine {
             last_enforced: HashMap::new(),
             last_game_mask: None,
             applied_process_rule_pids: HashMap::new(),
-            boosted_game_pids: HashSet::new(),
             dirty_needs_restore: false,
         };
         engine.push_log(
@@ -506,13 +420,24 @@ impl AllocatorEngine {
 
     /// Performs one telemetry & watchdog tick:
     /// 1. Refreshes OS system snapshot, CPU topology, and per-core utilization.
-    /// 2. Detects target game and handles auto-activation / auto-restore.
+    /// 2. Detects target game for optional auto-activation / auto-restore.
     /// 3. Computes CPU core partition, built-in CoreMasks, and RAM byte budgets.
-    /// 4. Applies CPU Set / Affinity core masks and background budgets when enforcement is active
-    ///    (never touching anti-cheat services).
+    /// 4. Applies persistent per-process core rules and active profile budgets/core masks
+    ///    across all user processes (supporting both `CpuSet` and `Affinity`).
     /// 5. Rebuilds live `AppRuntimeStatus` rows for the UI.
     pub fn tick(&mut self) {
         let mut snap = self.backend.snapshot();
+        snap.total_cpu_pct = sanitize_pct(snap.total_cpu_pct);
+        for pct in &mut snap.per_core_usage {
+            *pct = sanitize_pct(*pct);
+        }
+        for core in &mut snap.cpu_topology.cores {
+            core.usage_pct = sanitize_pct(core.usage_pct);
+        }
+        for proc in &mut snap.processes {
+            proc.cpu_pct = sanitize_pct(proc.cpu_pct);
+            proc.is_anti_cheat_protected = false;
+        }
         if !snap.cpu_topology.cores.is_empty() {
             self.cpu_topology = snap.cpu_topology.clone();
         } else {
@@ -524,7 +449,7 @@ impl AllocatorEngine {
 
         let profile = self.active_profile().clone();
 
-        // Detect active target game processes in snapshot.
+        // Detect active target game processes in snapshot (for optional auto-activation watchdog).
         let matching_game_procs: Vec<ProcessInfo> = snap
             .processes
             .iter()
@@ -535,15 +460,15 @@ impl AllocatorEngine {
         let game_running = !matching_game_procs.is_empty();
         if game_running {
             let total_game_ram: u64 = matching_game_procs.iter().map(|p| p.ram_bytes).sum();
-            let total_game_cpu: f32 = matching_game_procs.iter().map(|p| p.cpu_pct).sum();
+            let total_game_cpu: f32 =
+                sanitize_pct(matching_game_procs.iter().map(|p| p.cpu_pct).sum());
             let primary = &matching_game_procs[0];
             snap.active_game_detected = Some(ProcessInfo {
                 pid: primary.pid,
                 name: primary.name.clone(),
                 ram_bytes: total_game_ram,
                 cpu_pct: total_game_cpu,
-                is_anti_cheat_protected: primary.is_anti_cheat_protected
-                    || is_anti_cheat_protected_process(&primary.name),
+                is_anti_cheat_protected: false,
                 access_denied: primary.access_denied,
             });
         } else {
@@ -570,7 +495,7 @@ impl AllocatorEngine {
                     LogSeverity::Info,
                     &profile.target_game_display_name,
                     format!(
-                        "{} exited — restoring all background apps & core masks to normal",
+                        "{} exited — restoring all apps & core masks to normal",
                         profile.target_game_exe
                     ),
                 );
@@ -587,6 +512,20 @@ impl AllocatorEngine {
         // CPU Set Setter-style persistent per-executable rules apply to newly seen PIDs
         // automatically regardless of whether budget enforcement is engaged.
         let rule_controlled_pids = self.apply_process_core_rules(&snap.processes, &profile);
+
+        // Track PIDs explicitly managed by an enabled app card in `profile.background_apps`
+        // so legacy `target_game_exe` mask never conflicts with an explicit app card for the same exe.
+        let bg_rule_controlled_pids: HashSet<u32> = snap
+            .processes
+            .iter()
+            .filter(|p| {
+                profile
+                    .background_apps
+                    .iter()
+                    .any(|r| r.enabled && r.matches_process_name(&p.name))
+            })
+            .map(|p| p.pid)
+            .collect();
 
         // Power plan management.
         if self.enforcement_enabled {
@@ -614,27 +553,20 @@ impl AllocatorEngine {
             }
         }
 
-        // Build target game runtime status row + safe CPU Set / unprotected boost.
+        // Build index-0 legacy target game runtime status row + core mask application.
         let mut statuses = Vec::with_capacity(1 + profile.background_apps.len());
         let game_budget_bytes =
             compute_ram_budget_bytes(total_ram_bytes, profile.game_ram_target_pct);
         let game_pids: Vec<u32> = matching_game_procs.iter().map(|p| p.pid).collect();
-        let safe_game_pids: Vec<u32> = matching_game_procs
-            .iter()
-            .filter(|p| !is_anti_cheat_service(&p.name))
-            .map(|p| p.pid)
-            .collect();
-        let profile_game_pids: Vec<u32> = safe_game_pids
+        let profile_game_pids: Vec<u32> = game_pids
             .iter()
             .copied()
-            .filter(|pid| !rule_controlled_pids.contains(pid))
+            .filter(|pid| {
+                !rule_controlled_pids.contains(pid) && !bg_rule_controlled_pids.contains(pid)
+            })
             .collect();
         let game_ram_bytes: u64 = matching_game_procs.iter().map(|p| p.ram_bytes).sum();
-        let game_cpu_pct: f32 = matching_game_procs.iter().map(|p| p.cpu_pct).sum();
-        let game_is_protected = is_anti_cheat_protected_process(&profile.target_game_exe)
-            || matching_game_procs
-                .iter()
-                .any(|p| p.is_anti_cheat_protected || is_anti_cheat_protected_process(&p.name));
+        let game_cpu_pct: f32 = sanitize_pct(matching_game_procs.iter().map(|p| p.cpu_pct).sum());
 
         let game_display = if profile.target_game_display_name.trim().is_empty() {
             profile.target_game_exe.clone()
@@ -650,34 +582,27 @@ impl AllocatorEngine {
         let game_notes = if !game_running {
             format!("Waiting for {}", profile.target_game_exe)
         } else if !self.enforcement_enabled {
-            if let Some((rule_label, rule_cores, _)) = matching_game_process_rule {
-                if self.settings.allow_cpu_set_on_games {
-                    game_applied_mask_label = Some(rule_label.clone());
-                    game_applied_mode = CoreRestrictionMode::CpuSet;
-                    format!(
-                        "Process rule active: CPU Set {} ({} cores) • budget paused",
-                        rule_label,
-                        rule_cores.len()
-                    )
-                } else {
-                    "Detected (enforcement paused)".to_string()
-                }
+            if let Some((rule_label, rule_cores, rule_mode)) = matching_game_process_rule {
+                game_applied_mask_label = Some(rule_label.clone());
+                game_applied_mode = rule_mode;
+                format!(
+                    "Process rule active: {} {} ({} cores) • budget paused",
+                    rule_mode.short_label(),
+                    rule_label,
+                    rule_cores.len()
+                )
             } else {
                 "Detected (enforcement paused)".to_string()
             }
-        } else if safe_game_pids.is_empty() {
-            "Anti-cheat service (hard-blocked from handle access)".to_string()
         } else {
-            // Evaluate CoreMask application for the target game:
-            // Allowed when (!anti_cheat_safe_mode && !game_is_protected)
-            // OR (allow_cpu_set_on_games && mode == CpuSet).
             let mut note_parts: Vec<String> = Vec::new();
-            if let Some((rule_label, rule_cores, _)) = matching_game_process_rule {
-                if self.settings.allow_cpu_set_on_games && profile_game_pids.is_empty() {
+            if let Some((rule_label, rule_cores, rule_mode)) = matching_game_process_rule {
+                if profile_game_pids.is_empty() {
                     game_applied_mask_label = Some(rule_label.clone());
-                    game_applied_mode = CoreRestrictionMode::CpuSet;
+                    game_applied_mode = rule_mode;
                     note_parts.push(format!(
-                        "CPU Set: {} ({} cores)",
+                        "{}: {} ({} cores)",
+                        rule_mode.short_label(),
                         rule_label,
                         rule_cores.len()
                     ));
@@ -685,13 +610,7 @@ impl AllocatorEngine {
             }
             if !profile_game_pids.is_empty() {
                 if let Some((mask_name, mask_cores, mask_mode)) = resolved_game_mask {
-                    let can_apply_cpuset = mask_mode == CoreRestrictionMode::CpuSet
-                        && self.settings.allow_cpu_set_on_games;
-                    let can_apply_affinity = mask_mode == CoreRestrictionMode::Affinity
-                        && !profile.anti_cheat_safe_mode
-                        && !game_is_protected;
-
-                    if (can_apply_cpuset || can_apply_affinity) && !mask_cores.is_empty() {
+                    if mask_mode != CoreRestrictionMode::None && !mask_cores.is_empty() {
                         let key = LastGameMaskKey {
                             pids: profile_game_pids.clone(),
                             core_indices: mask_cores.clone(),
@@ -725,57 +644,23 @@ impl AllocatorEngine {
                             mask_name,
                             mask_cores.len()
                         ));
-                    } else if mask_mode == CoreRestrictionMode::Affinity
-                        && (profile.anti_cheat_safe_mode || game_is_protected)
-                    {
-                        note_parts.push(
-                            "Hard Affinity blocked by Anti-Cheat Safe Mode (use CPU Set)"
-                                .to_string(),
-                        );
                     }
                 }
             }
 
-            // Optional priority boost when safe mode is explicitly OFF on unprotected games.
-            if !profile.anti_cheat_safe_mode && !game_is_protected {
-                let primary_pid = safe_game_pids[0];
-                if !self.boosted_game_pids.contains(&primary_pid) {
-                    // Pass 0 if a CoreMask is already managing core selection so boost doesn't conflict.
-                    let boost_mask = if game_applied_mask_label.is_some() {
-                        0
-                    } else {
-                        self.core_partition.game_core_mask
-                    };
-                    match self.backend.boost_unprotected_game(primary_pid, boost_mask) {
-                        Ok(msg) => {
-                            self.boosted_game_pids.insert(primary_pid);
-                            self.dirty_needs_restore = true;
-                            self.push_log(LogSeverity::Success, &game_display, msg);
-                        }
-                        Err(err) => {
-                            self.push_log(LogSeverity::Warning, &game_display, err);
-                        }
-                    }
-                }
-                if note_parts.is_empty() {
-                    note_parts.push(format!(
-                        "Boosted on cores 0..{}",
-                        self.core_partition.game_cores.len()
-                    ));
-                } else {
-                    note_parts.push("Priority boosted".to_string());
-                }
-            } else if note_parts.is_empty() {
-                if !profile.anti_cheat_safe_mode && game_is_protected {
-                    note_parts
-                        .push("Anti-cheat protected (background isolation active)".to_string());
-                } else {
-                    note_parts
-                        .push("Anti-Cheat Safe Mode — game process never touched".to_string());
-                }
+            if note_parts.is_empty() {
+                note_parts.push("Running".to_string());
             }
 
             note_parts.join(" • ")
+        };
+
+        let game_status_kind = if !game_running {
+            AppStatusKind::Idle
+        } else if self.enforcement_enabled || game_applied_mask_label.is_some() {
+            AppStatusKind::Enforced
+        } else {
+            AppStatusKind::Idle
         };
 
         statuses.push(AppRuntimeStatus {
@@ -790,17 +675,13 @@ impl AllocatorEngine {
             budget_ram_pct: profile.game_ram_target_pct,
             current_cpu_pct: game_cpu_pct,
             cpu_cap_pct: None,
-            status: if game_running {
-                AppStatusKind::ProtectedGame
-            } else {
-                AppStatusKind::Idle
-            },
+            status: game_status_kind,
             notes: game_notes,
             applied_core_mask_label: game_applied_mask_label,
             applied_core_mode: game_applied_mode,
         });
 
-        // Process each background app rule.
+        // Process each managed app rule (no artificial name-based or game-based lockouts).
         for rule in &profile.background_apps {
             let matching_procs: Vec<&ProcessInfo> = snap
                 .processes
@@ -816,28 +697,18 @@ impl AllocatorEngine {
             };
 
             let current_ram_bytes: u64 = matching_procs.iter().map(|p| p.ram_bytes).sum();
-            let current_cpu_pct: f32 = matching_procs.iter().map(|p| p.cpu_pct).sum();
+            let current_cpu_pct: f32 = sanitize_pct(matching_procs.iter().map(|p| p.cpu_pct).sum());
             let all_pids: Vec<u32> = matching_procs.iter().map(|p| p.pid).collect();
 
-            // Hard safety filter: NEVER target anti-cheat protected processes, anti-cheat services,
-            // or the target game via a background rule.
-            let mut safe_pids = Vec::new();
-            let mut blocked_protected = false;
-            for proc in &matching_procs {
-                if proc.is_anti_cheat_protected
-                    || is_anti_cheat_protected_process(&proc.name)
-                    || is_anti_cheat_service(&proc.name)
-                    || profile.matches_game_name(&proc.name)
-                {
-                    blocked_protected = true;
-                } else {
-                    safe_pids.push(proc.pid);
-                }
-            }
-            safe_pids.sort_unstable();
+            let mut target_pids: Vec<u32> = matching_procs
+                .iter()
+                .map(|p| p.pid)
+                .filter(|&pid| pid != 0 && pid != 4 && pid != std::process::id())
+                .collect();
+            target_pids.sort_unstable();
 
             let (resolved_label, resolved_cores, resolved_mode) = self.resolve_rule_core_mask(rule);
-            let mask_eligible_pids: Vec<u32> = safe_pids
+            let mask_eligible_pids: Vec<u32> = target_pids
                 .iter()
                 .copied()
                 .filter(|pid| !rule_controlled_pids.contains(pid))
@@ -857,23 +728,6 @@ impl AllocatorEngine {
                     resolved_label,
                     resolved_mode,
                 )
-            } else if blocked_protected && safe_pids.is_empty() {
-                if self.enforcement_enabled {
-                    self.push_log_dedup(
-                        &rule.app_name,
-                        LogSeverity::Warning,
-                        format!(
-                            "Blocked rule for '{}' — matches anti-cheat protected or target game process",
-                            rule.exe_name
-                        ),
-                    );
-                }
-                (
-                    AppStatusKind::ProtectedGame,
-                    "Skipped — anti-cheat safety guard".to_string(),
-                    None,
-                    CoreRestrictionMode::None,
-                )
             } else if !self.enforcement_enabled {
                 let over_ram = current_ram_bytes > enforced_limit_bytes;
                 let over_cpu = current_cpu_pct > rule.cpu_cap_pct;
@@ -886,7 +740,7 @@ impl AllocatorEngine {
             } else {
                 let (st, note) = self.enforce_background_rule(
                     rule,
-                    &safe_pids,
+                    &target_pids,
                     &mask_eligible_pids,
                     enforced_limit_bytes,
                     current_ram_bytes,
@@ -933,9 +787,6 @@ impl AllocatorEngine {
         &self,
         exe_name: &str,
     ) -> Option<(String, Vec<usize>, CoreRestrictionMode)> {
-        if is_anti_cheat_service(exe_name) {
-            return None;
-        }
         for rule in &self.process_core_rules {
             if !rule.enabled
                 || rule.mode == CoreRestrictionMode::None
@@ -975,9 +826,6 @@ impl AllocatorEngine {
         }
 
         for proc in processes {
-            if is_anti_cheat_service(&proc.name) {
-                continue;
-            }
             let matched = self.process_core_rules.iter().find(|r| {
                 r.enabled
                     && r.mode != CoreRestrictionMode::None
@@ -993,17 +841,8 @@ impl AllocatorEngine {
                 continue;
             }
 
-            let is_game = profile.matches_game_name(&proc.name)
-                || proc.is_anti_cheat_protected
-                || is_anti_cheat_protected_process(&proc.name);
-            let effective_mode = if is_game {
-                CoreRestrictionMode::CpuSet
-            } else {
-                rule.mode
-            };
-            if is_game && !self.settings.allow_cpu_set_on_games {
-                continue;
-            }
+            let is_game = profile.matches_game_name(&proc.name);
+            let effective_mode = rule.mode;
 
             controlled.insert(proc.pid);
 
@@ -1439,10 +1278,7 @@ impl AllocatorEngine {
                 .snapshot
                 .processes
                 .iter()
-                .filter(|p| {
-                    self.active_profile().matches_game_name(&p.name)
-                        && !is_anti_cheat_service(&p.name)
-                })
+                .filter(|p| self.active_profile().matches_game_name(&p.name))
                 .map(|p| p.pid)
                 .collect();
             if !game_pids.is_empty() {
@@ -1461,7 +1297,7 @@ impl AllocatorEngine {
         );
     }
 
-    /// Assigns (or clears) the named `CoreMask` and `CoreRestrictionMode` for an existing background app rule.
+    /// Assigns (or clears) the named `CoreMask` and `CoreRestrictionMode` for an existing managed app rule.
     /// Clears any custom per-core override so the named mask takes effect.
     pub fn assign_app_core_mask(
         &mut self,
@@ -1501,7 +1337,8 @@ impl AllocatorEngine {
         }
     }
 
-    /// Sets explicit custom logical cores for a managed background app (or target game if `exe` matches it).
+    /// Sets explicit custom logical cores for a managed app (prioritizing `background_apps`,
+    /// falling back to legacy target game if no app card matches `exe`).
     /// Passing an empty `cores` vec clears the custom override and restores fallback to `core_mask_id`.
     pub fn set_app_custom_cores(
         &mut self,
@@ -1509,22 +1346,7 @@ impl AllocatorEngine {
         cores: Vec<usize>,
         mode: CoreRestrictionMode,
     ) {
-        if is_any_anti_cheat_service(exe) {
-            self.push_log(
-                LogSeverity::Warning,
-                exe,
-                "Blocked custom core selection — kernel anti-cheat service is hard-protected"
-                    .to_string(),
-            );
-            return;
-        }
-
-        if self.active_profile().matches_game_name(exe) {
-            self.set_game_custom_cores(cores, mode);
-            return;
-        }
-
-        let clean_cores = self.sanitize_core_indices(cores);
+        let clean_cores = self.sanitize_core_indices(cores.clone());
         let target_norm = normalize_exe_name(exe);
         let mut updated_name: Option<String> = None;
         let mut should_clear_running = false;
@@ -1553,10 +1375,7 @@ impl AllocatorEngine {
                     .snapshot
                     .processes
                     .iter()
-                    .filter(|p| {
-                        normalize_exe_name(&p.name) == target_norm
-                            && !is_anti_cheat_service(&p.name)
-                    })
+                    .filter(|p| normalize_exe_name(&p.name) == target_norm)
                     .map(|p| p.pid)
                     .collect();
                 if !matching_pids.is_empty() {
@@ -1586,34 +1405,22 @@ impl AllocatorEngine {
             if self.enforcement_enabled {
                 self.tick();
             }
+        } else if self.active_profile().matches_game_name(exe) {
+            self.set_game_custom_cores(cores, mode);
         }
     }
 
     /// Sets explicit custom logical cores for the active profile's target game.
-    /// Games only permit `CpuSet` (or `None` to clear); `Affinity` is safely coerced to `CpuSet`.
+    /// Supports both `CpuSet` and `Affinity` (or `None` to clear) without forced coercion.
     /// Passing an empty `cores` vec clears the custom override and restores fallback to `game_core_mask_id`.
     pub fn set_game_custom_cores(&mut self, cores: Vec<usize>, mode: CoreRestrictionMode) {
-        let game_exe = self.active_profile().target_game_exe.clone();
-        if is_any_anti_cheat_service(&game_exe) {
-            self.push_log(
-                LogSeverity::Warning,
-                &game_exe,
-                "Blocked custom game cores — target matches kernel anti-cheat service".to_string(),
-            );
-            return;
-        }
-
         let clean_cores = self.sanitize_core_indices(cores);
-        let effective_mode = match mode {
-            CoreRestrictionMode::Affinity => CoreRestrictionMode::CpuSet,
-            other => other,
-        };
         let game_name = self.active_profile().target_game_display_name.clone();
         let should_clear = {
             let profile = self.active_profile_mut();
             profile.game_custom_core_indices = clean_cores.clone();
-            profile.game_core_mode = effective_mode;
-            effective_mode == CoreRestrictionMode::None
+            profile.game_core_mode = mode;
+            mode == CoreRestrictionMode::None
                 || (clean_cores.is_empty() && profile.game_core_mask_id.is_none())
         };
         self.last_game_mask = None;
@@ -1623,10 +1430,7 @@ impl AllocatorEngine {
                 .snapshot
                 .processes
                 .iter()
-                .filter(|p| {
-                    self.active_profile().matches_game_name(&p.name)
-                        && !is_anti_cheat_service(&p.name)
-                })
+                .filter(|p| self.active_profile().matches_game_name(&p.name))
                 .map(|p| p.pid)
                 .collect();
             if !game_pids.is_empty() {
@@ -1640,7 +1444,7 @@ impl AllocatorEngine {
                 &game_name,
                 format!(
                     "Cleared custom game cores (mode: {}, using named mask)",
-                    effective_mode.label()
+                    mode.label()
                 ),
             );
         } else {
@@ -1650,7 +1454,7 @@ impl AllocatorEngine {
                 format!(
                     "Set custom game cores {} (mode: {})",
                     format_core_indices_summary(&clean_cores),
-                    effective_mode.label()
+                    mode.label()
                 ),
             );
         }
@@ -1666,30 +1470,15 @@ impl AllocatorEngine {
     }
 
     /// Creates or updates a persistent `ProcessCoreRule` (matched case-insensitively by `exe_name`).
-    /// Hard-blocks anti-cheat services; coerces game processes to `CpuSet` mode.
+    /// Permits both `CpuSet` and `Affinity` on any executable (including Valorant and other games).
     /// Immediately applies (or clears when disabled) on currently running matching PIDs.
     pub fn upsert_process_core_rule(&mut self, mut rule: ProcessCoreRule) {
         rule.exe_name = rule.exe_name.trim().to_string();
         if rule.exe_name.is_empty() {
             return;
         }
-        if is_any_anti_cheat_service(&rule.exe_name) {
-            self.push_log(
-                LogSeverity::Warning,
-                &rule.exe_name,
-                "Blocked process core rule — kernel anti-cheat service is hard-protected"
-                    .to_string(),
-            );
-            return;
-        }
 
         rule.core_indices = self.sanitize_core_indices(rule.core_indices);
-
-        let is_game_rule = self.active_profile().matches_game_name(&rule.exe_name)
-            || is_anti_cheat_protected_process(&rule.exe_name);
-        if is_game_rule && rule.mode == CoreRestrictionMode::Affinity {
-            rule.mode = CoreRestrictionMode::CpuSet;
-        }
 
         let target_norm = normalize_exe_name(&rule.exe_name);
         let summary = format_core_indices_summary(&rule.core_indices);
@@ -1713,9 +1502,7 @@ impl AllocatorEngine {
             .snapshot
             .processes
             .iter()
-            .filter(|p| {
-                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
-            })
+            .filter(|p| normalize_exe_name(&p.name) == target_norm)
             .map(|p| p.pid)
             .collect();
         for &pid in &matching_pids {
@@ -1767,9 +1554,7 @@ impl AllocatorEngine {
             .snapshot
             .processes
             .iter()
-            .filter(|p| {
-                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
-            })
+            .filter(|p| normalize_exe_name(&p.name) == target_norm)
             .map(|p| p.pid)
             .collect();
         for &pid in &matching_pids {
@@ -1788,24 +1573,14 @@ impl AllocatorEngine {
     }
 
     /// Returns the effective logical core indices currently configured for `exe`, if any.
-    /// Precedence: enabled `ProcessCoreRule` -> active profile target game -> active profile background rule.
-    /// Returns `None` for unrestricted processes or hard-blocked anti-cheat services.
+    /// Precedence: enabled `ProcessCoreRule` -> active profile app rule -> legacy profile target game.
+    /// Returns `None` for unrestricted processes.
     pub fn effective_core_indices_for(&self, exe: &str) -> Option<Vec<usize>> {
-        if is_anti_cheat_service(exe) {
-            return None;
-        }
-
         if let Some((_, cores, _)) = self.find_enabled_process_rule(exe) {
             return Some(cores);
         }
 
         let profile = self.active_profile();
-        if profile.matches_game_name(exe) {
-            return self
-                .resolve_game_core_mask(profile)
-                .map(|(_, cores, _)| cores);
-        }
-
         let target_norm = normalize_exe_name(exe);
         for rule in &profile.background_apps {
             if !rule.enabled {
@@ -1820,27 +1595,24 @@ impl AllocatorEngine {
             }
         }
 
+        if profile.matches_game_name(exe) {
+            return self
+                .resolve_game_core_mask(profile)
+                .map(|(_, cores, _)| cores);
+        }
+
         None
     }
 
     /// Immediately applies `cores` with `mode` to currently running PIDs matching `exe`
     /// (one-shot apply without creating a persistent `ProcessCoreRule`).
-    /// Hard-blocks anti-cheat services; games only permit `CpuSet` mode.
+    /// Permits both `CpuSet` and `Affinity` on any running process.
     pub fn apply_process_cores_now(
         &mut self,
         exe: &str,
         cores: Vec<usize>,
         mode: CoreRestrictionMode,
     ) -> Result<String, String> {
-        if is_any_anti_cheat_service(exe) {
-            let msg = format!(
-                "Blocked core assignment for '{}' — kernel anti-cheat service is hard-protected",
-                exe
-            );
-            self.push_log(LogSeverity::Warning, exe, msg.clone());
-            return Err(msg);
-        }
-
         if mode == CoreRestrictionMode::None {
             return self.clear_process_cores_now(exe);
         }
@@ -1855,29 +1627,18 @@ impl AllocatorEngine {
             .snapshot
             .processes
             .iter()
-            .filter(|p| {
-                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
-            })
+            .filter(|p| normalize_exe_name(&p.name) == target_norm)
             .cloned()
             .collect();
         if matching_procs.is_empty() {
             return Err(format!("No running processes found matching '{}'", exe));
         }
 
-        let is_game = self.active_profile().matches_game_name(exe)
-            || is_anti_cheat_protected_process(exe)
-            || matching_procs
-                .iter()
-                .any(|p| p.is_anti_cheat_protected || is_anti_cheat_protected_process(&p.name));
-        let effective_mode = if is_game {
-            CoreRestrictionMode::CpuSet
-        } else {
-            mode
-        };
+        let is_game = self.active_profile().matches_game_name(exe);
         let pids: Vec<u32> = matching_procs.iter().map(|p| p.pid).collect();
         let res = self
             .backend
-            .apply_core_mask(&pids, exe, &clean_cores, effective_mode, is_game);
+            .apply_core_mask(&pids, exe, &clean_cores, mode, is_game);
         match &res {
             Ok(msg) => {
                 self.dirty_needs_restore = true;
@@ -1892,20 +1653,12 @@ impl AllocatorEngine {
 
     /// Immediately clears CPU Set and Hard Affinity restrictions on currently running PIDs matching `exe`.
     pub fn clear_process_cores_now(&mut self, exe: &str) -> Result<String, String> {
-        if is_any_anti_cheat_service(exe) {
-            return Err(format!(
-                "Blocked — '{}' is a hard-protected kernel anti-cheat service",
-                exe
-            ));
-        }
         let target_norm = normalize_exe_name(exe);
         let pids: Vec<u32> = self
             .snapshot
             .processes
             .iter()
-            .filter(|p| {
-                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
-            })
+            .filter(|p| normalize_exe_name(&p.name) == target_norm)
             .map(|p| p.pid)
             .collect();
         if pids.is_empty() {
@@ -1920,9 +1673,8 @@ impl AllocatorEngine {
 
     /// CPU Set Setter-style one-click core mask assignment for ANY running process.
     ///
-    /// - Hard-blocks kernel anti-cheat services (`vgc`, `vgtray`, `EasyAntiCheat`, `BEService`, `BEDaisy`, `faceitservice`).
-    /// - Updates the target game mask if `exe_name` matches the active profile's target game.
-    /// - Updates an existing background rule if one matches `exe_name`.
+    /// - Updates an existing app rule if one matches `exe_name`.
+    /// - Falls back to the legacy target game mask if `exe_name` matches `target_game_exe` and no app rule exists.
     /// - Otherwise adds a lightweight core-management rule for `exe_name` (non-intrusive RAM/CPU limits)
     ///   or clears the process's mask when `mask_id` is `None` / `mode == None`.
     pub fn apply_quick_process_mask(
@@ -1931,24 +1683,6 @@ impl AllocatorEngine {
         mask_id: Option<String>,
         mode: CoreRestrictionMode,
     ) {
-        if is_anti_cheat_service(exe_name) {
-            self.push_log(
-                LogSeverity::Warning,
-                exe_name,
-                "Blocked core mask assignment — kernel anti-cheat service is hard-protected"
-                    .to_string(),
-            );
-            return;
-        }
-
-        if self.active_profile().matches_game_name(exe_name) {
-            self.assign_game_core_mask(mask_id, mode);
-            if self.enforcement_enabled {
-                self.tick();
-            }
-            return;
-        }
-
         let target_norm = normalize_exe_name(exe_name);
         let existing_idx = self.active_profile().background_apps.iter().position(|r| {
             r.matches_process_name(exe_name) || normalize_exe_name(&r.exe_name) == target_norm
@@ -1966,6 +1700,12 @@ impl AllocatorEngine {
                 rule.app_name.clone()
             };
             self.last_enforced.remove(&app_name);
+        } else if self.active_profile().matches_game_name(exe_name) {
+            self.assign_game_core_mask(mask_id, mode);
+            if self.enforcement_enabled {
+                self.tick();
+            }
+            return;
         } else if !clear_requested {
             let clean_display = exe_name
                 .trim()
@@ -2007,9 +1747,7 @@ impl AllocatorEngine {
                 .snapshot
                 .processes
                 .iter()
-                .filter(|p| {
-                    normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
-                })
+                .filter(|p| normalize_exe_name(&p.name) == target_norm)
                 .map(|p| p.pid)
                 .collect();
             if !matching_pids.is_empty() {
@@ -2050,29 +1788,7 @@ impl AllocatorEngine {
             }
         }
 
-        let game_cpuset_changed =
-            new_settings.allow_cpu_set_on_games != self.settings.allow_cpu_set_on_games;
         self.settings = new_settings;
-
-        if game_cpuset_changed {
-            self.last_game_mask = None;
-            if !self.settings.allow_cpu_set_on_games {
-                let game_pids: Vec<u32> = self
-                    .snapshot
-                    .processes
-                    .iter()
-                    .filter(|p| {
-                        self.active_profile().matches_game_name(&p.name)
-                            && !is_anti_cheat_service(&p.name)
-                    })
-                    .map(|p| p.pid)
-                    .collect();
-                if !game_pids.is_empty() {
-                    let _ = self.backend.clear_core_mask(&game_pids);
-                }
-            }
-        }
-
         Ok(())
     }
 
@@ -2277,7 +1993,6 @@ impl AllocatorEngine {
         if clear_process_rule_tracking {
             self.applied_process_rule_pids.clear();
         }
-        self.boosted_game_pids.clear();
         self.high_performance_power_active = false;
         self.dirty_needs_restore = false;
 
@@ -2331,7 +2046,7 @@ fn bytes_to_pct(bytes: u64, total_ram_bytes: u64) -> f32 {
     if total_ram_bytes == 0 {
         return 0.0;
     }
-    (bytes as f64 / total_ram_bytes as f64 * 100.0) as f32
+    sanitize_pct((bytes as f64 / total_ram_bytes as f64 * 100.0) as f32)
 }
 
 #[cfg(test)]
@@ -2366,6 +2081,13 @@ mod tests {
         assert_eq!(compute_ram_budget_bytes(0, 27.0), 0);
         assert_eq!(compute_ram_budget_bytes(ram_16gb, -5.0), 0);
         assert_eq!(compute_ram_budget_bytes(ram_16gb, 150.0), ram_16gb);
+
+        // Verify sanitize_pct eliminates -0.0 and NaN.
+        let neg_zero = sanitize_pct(-0.0);
+        assert_eq!(neg_zero, 0.0);
+        assert!(neg_zero.is_sign_positive());
+        assert_eq!(sanitize_pct(f32::NAN), 0.0);
+        assert_eq!(sanitize_pct(150.0), 100.0);
     }
 
     #[test]
@@ -2525,7 +2247,7 @@ mod tests {
     }
 
     #[test]
-    fn anti_cheat_guard_detects_vanguard_eac_battleye_faceit() {
+    fn no_artificial_process_name_protection_blocks_valorant_or_other_apps() {
         for exe in [
             "VALORANT-Win64-Shipping.exe",
             "vgc.exe",
@@ -2535,36 +2257,18 @@ mod tests {
             "BEService.exe",
             "BEDaisy.sys",
             "FACEITService.exe",
-            "C:\\Program Files\\Riot Vanguard\\vgc.exe",
+            "Spotify.exe",
+            "Discord.exe",
         ] {
             assert!(
-                is_anti_cheat_protected_process(exe),
-                "expected '{}' to be anti-cheat protected",
+                !is_anti_cheat_protected_process(exe),
+                "expected '{}' NOT to be artificially blocked",
                 exe
             );
-        }
-
-        for svc in [
-            "vgc.exe",
-            "vgtray.exe",
-            "EasyAntiCheat_EOS.exe",
-            "BEService.exe",
-            "BEDaisy.sys",
-            "FACEITService.exe",
-        ] {
             assert!(
-                is_anti_cheat_service(svc),
-                "expected '{}' to be hard-blocked anti-cheat service",
-                svc
-            );
-        }
-        assert!(!is_anti_cheat_service("VALORANT-Win64-Shipping.exe"));
-
-        for safe_bg in ["Spotify.exe", "Discord.exe", "chrome.exe", "obs64.exe"] {
-            assert!(
-                !is_anti_cheat_protected_process(safe_bg),
-                "expected '{}' NOT to be anti-cheat protected",
-                safe_bg
+                !is_anti_cheat_service(exe),
+                "expected '{}' NOT to be artificially blocked",
+                exe
             );
         }
     }
@@ -2716,14 +2420,14 @@ mod tests {
     }
 
     #[test]
-    fn engine_never_touches_vanguard_or_eac_services_even_if_configured_in_rules() {
+    fn engine_allows_full_customization_on_valorant_with_cpuset_and_affinity() {
         let processes = vec![
             ProcessInfo {
                 pid: 100,
                 name: "VALORANT-Win64-Shipping.exe".to_string(),
                 ram_bytes: 4 * GIB,
                 cpu_pct: 35.0,
-                is_anti_cheat_protected: true,
+                is_anti_cheat_protected: false,
                 access_denied: false,
             },
             ProcessInfo {
@@ -2731,14 +2435,6 @@ mod tests {
                 name: "vgc.exe".to_string(),
                 ram_bytes: 128 * MIB,
                 cpu_pct: 1.0,
-                is_anti_cheat_protected: true,
-                access_denied: false,
-            },
-            ProcessInfo {
-                pid: 102,
-                name: "EasyAntiCheat_EOS.exe".to_string(),
-                ram_bytes: 96 * MIB,
-                cpu_pct: 0.5,
                 is_anti_cheat_protected: false,
                 access_denied: false,
             },
@@ -2754,20 +2450,20 @@ mod tests {
         let spy_state = new_spy_state(processes);
 
         let mut profile = ResourceProfile::builtin_presets().remove(0);
-        profile.anti_cheat_safe_mode = false;
+        // Add Valorant directly as a first-class managed app card on the Dashboard.
         profile.background_apps.push(AppBudgetRule {
-            app_name: "VanguardAttempt".to_string(),
-            exe_name: "vgc.exe,EasyAntiCheat_EOS.exe,VALORANT-Win64-Shipping.exe".to_string(),
+            app_name: "Valorant".to_string(),
+            exe_name: "VALORANT-Win64-Shipping.exe".to_string(),
             enabled: true,
-            ram_budget_pct: 2.0,
-            cpu_cap_pct: 2.0,
+            ram_budget_pct: 30.0,
+            cpu_cap_pct: 100.0,
             pin_to_background_cores: true,
-            efficiency_mode: true,
-            priority_class: PriorityClass::Idle,
-            trim_working_set: true,
-            core_mask_id: Some(MASK_ID_BG_CORES.to_string()),
-            core_mode: CoreRestrictionMode::CpuSet,
-            custom_core_indices: Vec::new(),
+            efficiency_mode: false,
+            priority_class: PriorityClass::High,
+            trim_working_set: false,
+            core_mask_id: None,
+            core_mode: CoreRestrictionMode::Affinity,
+            custom_core_indices: vec![0, 1, 2, 3],
         });
 
         let backend = Box::new(SpyBackend {
@@ -2780,47 +2476,58 @@ mod tests {
             engine.tick();
             assert!(engine.is_enforcement_enabled());
 
-            // Also attempt quick-assign, custom cores, and persistent process rule on vgc.exe — MUST all be hard-blocked!
-            engine.apply_quick_process_mask(
-                "vgc.exe",
-                Some(MASK_ID_BG_CORES.to_string()),
-                CoreRestrictionMode::CpuSet,
+            // Valorant app card custom cores & Affinity apply cleanly without any Protected refusal!
+            assert_eq!(
+                engine.effective_core_indices_for("VALORANT-Win64-Shipping.exe"),
+                Some(vec![0, 1, 2, 3])
             );
-            engine.set_app_custom_cores("vgc.exe", vec![6, 7], CoreRestrictionMode::CpuSet);
+
+            // One-shot apply with BOTH CpuSet and Affinity succeeds on Valorant!
+            assert!(engine
+                .apply_process_cores_now(
+                    "VALORANT-Win64-Shipping.exe",
+                    vec![0, 1, 2, 3, 4, 5],
+                    CoreRestrictionMode::CpuSet
+                )
+                .is_ok());
+            assert!(engine
+                .apply_process_cores_now(
+                    "VALORANT-Win64-Shipping.exe",
+                    vec![0, 2, 4],
+                    CoreRestrictionMode::Affinity
+                )
+                .is_ok());
+
+            // Persistent rule on vgc.exe is also permitted (no artificial blocklist).
             engine.upsert_process_core_rule(ProcessCoreRule {
                 exe_name: "vgc.exe".to_string(),
                 core_indices: vec![6, 7],
                 mode: CoreRestrictionMode::CpuSet,
                 enabled: true,
             });
-            engine.upsert_process_core_rule(ProcessCoreRule {
-                exe_name: "EasyAntiCheat_EOS.exe".to_string(),
-                core_indices: vec![6, 7],
-                mode: CoreRestrictionMode::Affinity,
-                enabled: true,
-            });
-            assert!(engine.process_core_rules().is_empty());
-            assert_eq!(engine.effective_core_indices_for("vgc.exe"), None);
+            assert_eq!(
+                engine.effective_core_indices_for("vgc.exe"),
+                Some(vec![6, 7])
+            );
             assert!(engine
-                .apply_process_cores_now("vgc.exe", vec![6, 7], CoreRestrictionMode::CpuSet)
-                .is_err());
+                .apply_process_cores_now("vgc.exe", vec![6, 7], CoreRestrictionMode::Affinity)
+                .is_ok());
 
             let st = spy_state.lock().unwrap();
-            assert_eq!(st.budgeted_pids, vec![200]); // ONLY Spotify budgeted!
-            assert!(st.boosted_pids.is_empty()); // Valorant NEVER boosted!
-                                                 // Anti-cheat services 101 (vgc) & 102 (EAC) MUST NEVER appear in core_masked_calls!
-            for call in &st.core_masked_calls {
-                assert!(
-                    !call.pids.contains(&101),
-                    "vgc.exe must NEVER be core-masked"
-                );
-                assert!(!call.pids.contains(&102), "EAC must NEVER be core-masked");
-            }
-            // Valorant (100) receives low-privilege CpuSet hint when allow_cpu_set_on_games is true.
+            assert!(st.budgeted_pids.contains(&100));
+            assert!(st.budgeted_pids.contains(&200));
             assert!(st.core_masked_calls.iter().any(|call| {
                 call.pids == vec![100]
+                    && call.core_indices == vec![0, 1, 2, 3, 4, 5]
                     && call.mode == CoreRestrictionMode::CpuSet
-                    && call.is_game_process
+            }));
+            assert!(st.core_masked_calls.iter().any(|call| {
+                call.pids == vec![100]
+                    && call.core_indices == vec![0, 2, 4]
+                    && call.mode == CoreRestrictionMode::Affinity
+            }));
+            assert!(st.core_masked_calls.iter().any(|call| {
+                call.pids == vec![101] && call.mode == CoreRestrictionMode::CpuSet
             }));
             assert_eq!(st.power_states, vec![true]);
         } // Drop occurs here -> MUST guarantee restore_all() when clear_masks_on_exit is true!
@@ -2830,14 +2537,14 @@ mod tests {
     }
 
     #[test]
-    fn custom_cores_override_named_masks_and_empty_falls_back() {
+    fn custom_cores_override_named_masks_and_preserve_affinity_on_valorant() {
         let processes = vec![
             ProcessInfo {
                 pid: 100,
                 name: "VALORANT-Win64-Shipping.exe".to_string(),
                 ram_bytes: 4 * GIB,
                 cpu_pct: 35.0,
-                is_anti_cheat_protected: true,
+                is_anti_cheat_protected: false,
                 access_denied: false,
             },
             ProcessInfo {
@@ -2869,7 +2576,7 @@ mod tests {
             Some(vec![12, 13, 14, 15])
         );
 
-        // Set custom cores on game (passing Affinity MUST be coerced to CpuSet for game safety!)
+        // Set custom cores on Valorant with Affinity — MUST NOT be coerced to CpuSet!
         engine.set_game_custom_cores(vec![5, 2, 0, 2, 99], CoreRestrictionMode::Affinity);
         assert_eq!(
             engine.active_profile().game_custom_core_indices,
@@ -2877,7 +2584,7 @@ mod tests {
         );
         assert_eq!(
             engine.active_profile().game_core_mode,
-            CoreRestrictionMode::CpuSet
+            CoreRestrictionMode::Affinity
         );
         assert_eq!(
             engine.effective_core_indices_for("VALORANT-Win64-Shipping.exe"),
@@ -2900,7 +2607,7 @@ mod tests {
             assert!(st.core_masked_calls.iter().any(|c| {
                 c.pids == vec![100]
                     && c.core_indices == vec![0, 2, 5]
-                    && c.mode == CoreRestrictionMode::CpuSet
+                    && c.mode == CoreRestrictionMode::Affinity
                     && c.is_game_process
             }));
             assert!(st.core_masked_calls.iter().any(|c| {
@@ -2940,7 +2647,7 @@ mod tests {
                 name: "VALORANT-Win64-Shipping.exe".to_string(),
                 ram_bytes: 3 * GIB,
                 cpu_pct: 30.0,
-                is_anti_cheat_protected: true,
+                is_anti_cheat_protected: false,
                 access_denied: false,
             },
         ];
@@ -2956,11 +2663,11 @@ mod tests {
         let mut engine = AllocatorEngine::with_backend(backend, vec![profile]);
         assert!(!engine.is_enforcement_enabled());
 
-        // Add persistent rules for obs64.exe and Valorant (even passing Affinity for Valorant -> forced CpuSet).
+        // Add persistent rules for obs64.exe (CpuSet) and Valorant (Affinity — preserved as Affinity!).
         engine.upsert_process_core_rule(ProcessCoreRule {
             exe_name: "obs64.exe".to_string(),
             core_indices: vec![14, 12, 13, 14],
-            mode: CoreRestrictionMode::Affinity,
+            mode: CoreRestrictionMode::CpuSet,
             enabled: true,
         });
         engine.upsert_process_core_rule(ProcessCoreRule {
@@ -2981,7 +2688,7 @@ mod tests {
         );
         assert_eq!(
             engine.process_core_rules()[1].mode,
-            CoreRestrictionMode::CpuSet
+            CoreRestrictionMode::Affinity
         );
 
         // First tick applies each rule ONCE to PID 301 and PID 401.
@@ -3005,7 +2712,7 @@ mod tests {
                 "obs64 PID 301 should be masked exactly once across repeated ticks"
             );
             assert_eq!(obs_calls[0].core_indices, vec![12, 13, 14]);
-            assert_eq!(obs_calls[0].mode, CoreRestrictionMode::Affinity);
+            assert_eq!(obs_calls[0].mode, CoreRestrictionMode::CpuSet);
             assert!(!obs_calls[0].is_game_process);
 
             let game_calls: Vec<&CoreMaskCall> = st
@@ -3019,7 +2726,7 @@ mod tests {
                 "Valorant PID 401 should be masked exactly once across repeated ticks"
             );
             assert_eq!(game_calls[0].core_indices, vec![0, 1, 2, 3, 4, 5]);
-            assert_eq!(game_calls[0].mode, CoreRestrictionMode::CpuSet);
+            assert_eq!(game_calls[0].mode, CoreRestrictionMode::Affinity);
             assert!(game_calls[0].is_game_process);
         }
 

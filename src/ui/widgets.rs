@@ -113,21 +113,30 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, accent: Color32, tooltip: Opti
     }
 }
 
-/// Renders an application runtime status badge (`Vanguard Protected`, `Enforced`, `Trimmed`, `Idle`, `Access Denied`).
-pub fn app_status_badge(
-    ui: &mut egui::Ui,
-    status: AppStatusKind,
-    notes: &str,
-    is_vanguard_game: bool,
-) {
+/// Normalizes `-0.0`, negative values, and `NaN` to `+0.0` so UI readouts never display `-0.0%`.
+pub fn sanitize_non_negative_f32(val: f32) -> f32 {
+    if !val.is_finite() || val <= 0.0 {
+        0.0
+    } else {
+        val
+    }
+}
+
+/// Clamps a percentage to `[0.0, 100.0]` and normalizes `-0.0` / `NaN` to `+0.0`.
+pub fn sanitize_pct(val: f32) -> f32 {
+    if !val.is_finite() || val <= 0.0 {
+        0.0
+    } else if val >= 100.0 {
+        100.0
+    } else {
+        val
+    }
+}
+
+/// Renders an application runtime status badge (`Active`, `Enforced`, `Trimmed / Capped`, `Idle`, `Access Denied`).
+pub fn app_status_badge(ui: &mut egui::Ui, status: AppStatusKind, notes: &str) {
     let (label, color) = match status {
-        AppStatusKind::ProtectedGame => {
-            if is_vanguard_game {
-                ("Vanguard Protected", theme::ACCENT_GAME)
-            } else {
-                ("Protected (Safe)", theme::ACCENT_CYAN)
-            }
-        }
+        AppStatusKind::ProtectedGame => ("Active", theme::ACCENT_CYAN),
         AppStatusKind::Enforced => ("Enforced", theme::STATUS_OK),
         AppStatusKind::Throttled => ("Trimmed / Capped", theme::ACCENT_AMBER),
         AppStatusKind::Idle => ("Idle", theme::TEXT_MUTED),
@@ -492,12 +501,12 @@ pub fn draw_stacked_allocation_bar(
     });
 }
 
-/// Visual CPU Core Map showing logical cores partitioned into Game-Reserved Cores (crimson/cyan)
+/// Visual CPU Core Map showing logical cores partitioned into Primary Cores (crimson/cyan)
 /// and Background-Pinned Cores (blurple/emerald).
 pub fn draw_cpu_core_map(
     ui: &mut egui::Ui,
     partition: &CorePartition,
-    game_name: &str,
+    primary_label: &str,
     enforcement_active: bool,
 ) {
     ui.vertical(|ui| {
@@ -513,7 +522,7 @@ pub fn draw_cpu_core_map(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} logical cores  |  Game: {} (0x{:X})  |  BG: {} (0x{:X})",
+                        "{} logical cores  |  Primary: {} (0x{:X})  |  BG: {} (0x{:X})",
                         partition.logical_cores,
                         partition.game_cores.len(),
                         partition.game_core_mask,
@@ -562,7 +571,7 @@ pub fn draw_cpu_core_map(
                 (
                     theme::ACCENT_DISCORD,
                     "BG",
-                    "Background-Pinned Core: Spotify, Discord, and capped background apps are pinned here.",
+                    "Background-Pinned Core: Apps set to Auto (BG Pool) are pinned here.",
                 )
             } else if is_game && is_bg {
                 (
@@ -578,8 +587,8 @@ pub fn draw_cpu_core_map(
                 };
                 (
                     c,
-                    "GAME",
-                    "Game-Reserved Core: Kept clear of pinned background apps so the game has clean L2/L3 cache.",
+                    "PRI",
+                    "Primary Core: Kept clear of Auto (BG Pool) pinned background apps for clean L2/L3 cache.",
                 )
             };
 
@@ -620,7 +629,7 @@ pub fn draw_cpu_core_map(
                         if is_bg && !is_game {
                             "Background Pool"
                         } else {
-                            game_name
+                            primary_label
                         },
                         role_desc
                     ));
@@ -648,7 +657,7 @@ pub fn draw_cpu_core_map(
                 ui.painter()
                     .rect_stroke(r, Rounding::same(2.0), Stroke::new(1.0_f32, game_color));
                 ui.label(
-                    RichText::new(format!("{} Reserved Cores", game_name))
+                    RichText::new(format!("{} Cores", primary_label))
                         .size(11.0)
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -667,7 +676,7 @@ pub fn draw_cpu_core_map(
                     Stroke::new(1.0_f32, theme::ACCENT_DISCORD),
                 );
                 ui.label(
-                    RichText::new("Background-Pinned Cores (Affinity Isolated)")
+                    RichText::new("Background-Pinned Cores (Auto BG Pool)")
                         .size(11.0)
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -687,10 +696,10 @@ pub fn core_mode_badge(ui: &mut egui::Ui, mode: CoreRestrictionMode, mask_label:
     };
     let tooltip = match mode {
         CoreRestrictionMode::CpuSet => {
-            "Windows CPU Set (Soft Hint): Steers the OS scheduler toward the chosen cores without hard-locking threads or injecting memory. Anti-cheat friendly."
+            "Windows CPU Set (Soft Hint): Steers the OS scheduler toward the chosen cores without hard-locking threads."
         }
         CoreRestrictionMode::Affinity => {
-            "Hard Process Affinity: Strictly pins process threads to the selected logical core bitmask (ideal for keeping background apps off gaming cores)."
+            "Hard Process Affinity: Strictly pins process threads to the selected logical core bitmask."
         }
         CoreRestrictionMode::None => {
             "No CPU Set or Affinity restriction — Windows schedules threads across all logical cores."
@@ -734,12 +743,13 @@ pub fn draw_per_core_heatmap(ui: &mut egui::Ui, topology: &CpuTopology, per_core
             let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
 
             let core_info = topology.cores.get(idx);
-            let usage = per_core_usage
-                .get(idx)
-                .copied()
-                .or_else(|| core_info.map(|c| c.usage_pct))
-                .unwrap_or(0.0)
-                .clamp(0.0, 100.0);
+            let usage = sanitize_pct(
+                per_core_usage
+                    .get(idx)
+                    .copied()
+                    .or_else(|| core_info.map(|c| c.usage_pct))
+                    .unwrap_or(0.0),
+            );
 
             let heat_color = theme::core_usage_color(usage);
             let rounding = Rounding::same(6.0);
@@ -1776,12 +1786,13 @@ fn draw_core_picker_columns_inner(
 
             if is_hovered {
                 let core_info = topology.cores.iter().find(|c| c.logical_index == core_idx);
-                let usage = per_core_usage
-                    .get(core_idx)
-                    .copied()
-                    .or_else(|| core_info.map(|c| c.usage_pct))
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 100.0);
+                let usage = sanitize_pct(
+                    per_core_usage
+                        .get(core_idx)
+                        .copied()
+                        .or_else(|| core_info.map(|c| c.usage_pct))
+                        .unwrap_or(0.0),
+                );
                 hovered_tip = Some(format_core_tooltip(
                     core_idx,
                     Some(&item.label),

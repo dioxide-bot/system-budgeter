@@ -3,9 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, RefreshKind, System};
 
-use crate::allocator::{is_anti_cheat_protected_process, is_anti_cheat_service};
 use crate::models::{
-    AppBudgetRule, CoreRestrictionMode, CpuCoreInfo, CpuTopology, EnforcementAction,
+    sanitize_pct, AppBudgetRule, CoreRestrictionMode, CpuCoreInfo, CpuTopology, EnforcementAction,
     EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
 };
 use crate::platform::PlatformBackend;
@@ -21,7 +20,6 @@ struct SimulatedProcess {
     current_ram_bytes: u64,
     base_cpu_pct: f32,
     current_cpu_pct: f32,
-    is_anti_cheat_protected: bool,
     ram_cap_bytes: Option<u64>,
     cpu_cap_pct: Option<f32>,
     assigned_cores: Option<Vec<usize>>,
@@ -174,7 +172,7 @@ impl MockBackend {
                 is_e_core: false,
                 ccd_index: 0,
                 is_smt_sibling: is_smt,
-                usage_pct: cpu.cpu_usage().clamp(0.0, 100.0),
+                usage_pct: sanitize_pct(cpu.cpu_usage()),
             });
         }
         if cores.is_empty() {
@@ -194,7 +192,7 @@ impl MockBackend {
 
     fn initial_demo_processes() -> Vec<SimulatedProcess> {
         vec![
-            // Valorant (~25.5% of 16 GB = ~4,180 MB) — protected by Riot Vanguard
+            // Valorant (~25.5% of 16 GB = ~4,180 MB) — fully customizable (CPU Set or Hard Affinity)
             SimulatedProcess {
                 pid: 4100,
                 name: "VALORANT-Win64-Shipping.exe".to_string(),
@@ -202,7 +200,6 @@ impl MockBackend {
                 current_ram_bytes: 4180 * MIB,
                 base_cpu_pct: 36.5,
                 current_cpu_pct: 36.5,
-                is_anti_cheat_protected: true,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -210,7 +207,7 @@ impl MockBackend {
                 efficiency_mode: false,
                 priority: PriorityClass::Normal,
             },
-            // Riot Vanguard kernel helper services
+            // Riot Vanguard helper services
             SimulatedProcess {
                 pid: 1120,
                 name: "vgc.exe".to_string(),
@@ -218,7 +215,6 @@ impl MockBackend {
                 current_ram_bytes: 138 * MIB,
                 base_cpu_pct: 0.9,
                 current_cpu_pct: 0.9,
-                is_anti_cheat_protected: true,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -233,7 +229,6 @@ impl MockBackend {
                 current_ram_bytes: 42 * MIB,
                 base_cpu_pct: 0.2,
                 current_cpu_pct: 0.2,
-                is_anti_cheat_protected: true,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -249,7 +244,6 @@ impl MockBackend {
                 current_ram_bytes: 1180 * MIB,
                 base_cpu_pct: 7.4,
                 current_cpu_pct: 7.4,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -264,7 +258,6 @@ impl MockBackend {
                 current_ram_bytes: 750 * MIB,
                 base_cpu_pct: 5.2,
                 current_cpu_pct: 5.2,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -280,7 +273,6 @@ impl MockBackend {
                 current_ram_bytes: 980 * MIB,
                 base_cpu_pct: 6.8,
                 current_cpu_pct: 6.8,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -295,7 +287,6 @@ impl MockBackend {
                 current_ram_bytes: 670 * MIB,
                 base_cpu_pct: 5.4,
                 current_cpu_pct: 5.4,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -310,7 +301,6 @@ impl MockBackend {
                 current_ram_bytes: 380 * MIB,
                 base_cpu_pct: 2.9,
                 current_cpu_pct: 2.9,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -326,7 +316,6 @@ impl MockBackend {
                 current_ram_bytes: 1320 * MIB,
                 base_cpu_pct: 8.6,
                 current_cpu_pct: 8.6,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -341,7 +330,6 @@ impl MockBackend {
                 current_ram_bytes: 890 * MIB,
                 base_cpu_pct: 5.8,
                 current_cpu_pct: 5.8,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -357,7 +345,6 @@ impl MockBackend {
                 current_ram_bytes: 290 * MIB,
                 base_cpu_pct: 1.1,
                 current_cpu_pct: 1.1,
-                is_anti_cheat_protected: false,
                 ram_cap_bytes: None,
                 cpu_cap_pct: None,
                 assigned_cores: None,
@@ -424,7 +411,7 @@ impl MockBackend {
         }
 
         for (i, load) in per_core.iter_mut().enumerate() {
-            *load = load.clamp(0.0, 100.0);
+            *load = sanitize_pct(*load);
             if let Some(core_info) = self.topology.cores.get_mut(i) {
                 core_info.usage_pct = *load;
             }
@@ -444,19 +431,21 @@ impl PlatformBackend for MockBackend {
                     pid: p.pid,
                     name: p.name.clone(),
                     ram_bytes: p.current_ram_bytes,
-                    cpu_pct: p.current_cpu_pct,
-                    is_anti_cheat_protected: p.is_anti_cheat_protected,
+                    cpu_pct: sanitize_pct(p.current_cpu_pct),
+                    is_anti_cheat_protected: false,
                     access_denied: false,
                 })
                 .collect();
 
             let proc_ram: u64 = processes.iter().map(|p| p.ram_bytes).sum();
             let used_ram_bytes = (proc_ram + 2150 * MIB).min(self.total_ram_bytes);
-            let total_cpu_pct: f32 = processes
-                .iter()
-                .map(|p| p.cpu_pct)
-                .sum::<f32>()
-                .clamp(1.0, 99.0);
+            let total_cpu_pct: f32 = sanitize_pct(
+                processes
+                    .iter()
+                    .map(|p| p.cpu_pct)
+                    .sum::<f32>()
+                    .clamp(1.0, 99.0),
+            );
 
             SystemSnapshot {
                 total_ram_bytes: self.total_ram_bytes,
@@ -484,12 +473,12 @@ impl PlatformBackend for MockBackend {
             let logical_cores = sys.cpus().len().max(1);
             let total_ram_bytes = sys.total_memory();
             let used_ram_bytes = sys.used_memory();
-            let total_cpu_pct = sys.global_cpu_usage();
+            let total_cpu_pct = sanitize_pct(sys.global_cpu_usage());
 
             let per_core_usage: Vec<f32> = sys
                 .cpus()
                 .iter()
-                .map(|c| c.cpu_usage().clamp(0.0, 100.0))
+                .map(|c| sanitize_pct(c.cpu_usage()))
                 .collect();
             for (i, &usage) in per_core_usage.iter().enumerate() {
                 if let Some(core) = self.topology.cores.get_mut(i) {
@@ -504,10 +493,10 @@ impl PlatformBackend for MockBackend {
                     let name = process.name().to_string_lossy().to_string();
                     ProcessInfo {
                         pid: pid.as_u32(),
-                        is_anti_cheat_protected: is_anti_cheat_protected_process(&name),
+                        is_anti_cheat_protected: false,
                         name,
                         ram_bytes: process.memory(),
-                        cpu_pct: process.cpu_usage() / logical_cores as f32,
+                        cpu_pct: sanitize_pct(process.cpu_usage() / logical_cores as f32),
                         access_denied: false,
                     }
                 })
@@ -562,18 +551,10 @@ impl PlatformBackend for MockBackend {
 
         if self.demo_mode {
             for &pid in pids {
+                if pid == 0 || pid == 4 || pid == std::process::id() {
+                    continue;
+                }
                 if let Some(proc) = self.sim_processes.iter_mut().find(|p| p.pid == pid) {
-                    if proc.is_anti_cheat_protected || is_anti_cheat_service(&proc.name) {
-                        report
-                            .actions
-                            .push(EnforcementAction::SkippedAntiCheatProtected {
-                                reason: format!(
-                                    "Refused to modify protected process {}",
-                                    proc.name
-                                ),
-                            });
-                        continue;
-                    }
                     proc.ram_cap_bytes = Some(per_pid_ram);
                     proc.cpu_cap_pct = Some(per_pid_cpu);
                     proc.efficiency_mode = rule.efficiency_mode;
@@ -587,7 +568,11 @@ impl PlatformBackend for MockBackend {
                 }
             }
         } else {
-            report.pids_succeeded.extend_from_slice(pids);
+            for &pid in pids {
+                if pid != 0 && pid != 4 && pid != std::process::id() {
+                    report.pids_succeeded.push(pid);
+                }
+            }
         }
 
         if !report.pids_succeeded.is_empty() {
@@ -623,20 +608,13 @@ impl PlatformBackend for MockBackend {
         app_name: &str,
         core_indices: &[usize],
         mode: CoreRestrictionMode,
-        is_game_process: bool,
+        _is_game_process: bool,
     ) -> Result<String, String> {
         if pids.is_empty() {
             return Ok(format!("No running PIDs for {}", app_name));
         }
         if mode == CoreRestrictionMode::None || core_indices.is_empty() {
             return self.clear_core_mask(pids);
-        }
-        if is_game_process && mode != CoreRestrictionMode::CpuSet {
-            return Err(format!(
-                "Refused {} on game process {} (only low-privilege CPU Set hints are allowed on games)",
-                mode.label(),
-                app_name
-            ));
         }
 
         let valid_cores: Vec<usize> = core_indices
@@ -650,14 +628,11 @@ impl PlatformBackend for MockBackend {
 
         let mut applied_count = 0usize;
         for &pid in pids {
+            if pid == 0 || pid == 4 || pid == std::process::id() {
+                continue;
+            }
             if self.demo_mode {
                 if let Some(proc) = self.sim_processes.iter_mut().find(|p| p.pid == pid) {
-                    if is_anti_cheat_service(&proc.name) {
-                        continue;
-                    }
-                    if !is_game_process && proc.is_anti_cheat_protected {
-                        continue;
-                    }
                     proc.assigned_cores = Some(valid_cores.clone());
                     proc.core_mode = mode;
                     self.applied_core_masks
@@ -706,12 +681,6 @@ impl PlatformBackend for MockBackend {
     ) -> Result<String, String> {
         if self.demo_mode {
             if let Some(proc) = self.sim_processes.iter_mut().find(|p| p.pid == pid) {
-                if proc.is_anti_cheat_protected || is_anti_cheat_service(&proc.name) {
-                    return Err(format!(
-                        "Refused to boost anti-cheat protected process {} (PID {})",
-                        proc.name, pid
-                    ));
-                }
                 proc.priority = PriorityClass::AboveNormal;
                 if game_core_mask != 0 {
                     let indices: Vec<usize> = (0..self.topology.logical_count)
@@ -817,5 +786,75 @@ impl PlatformBackend for MockBackend {
         } else {
             "Host Telemetry (Non-Windows Simulation)"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_backend_allows_cpuset_and_affinity_on_valorant_and_all_processes() {
+        let mut backend = MockBackend::new(true);
+        let snap = backend.snapshot();
+
+        // No process in demo snapshot should be marked protected.
+        for proc in &snap.processes {
+            assert!(
+                !proc.is_anti_cheat_protected,
+                "Process '{}' must not be flagged protected",
+                proc.name
+            );
+        }
+
+        let val_pid = snap
+            .processes
+            .iter()
+            .find(|p| p.name == "VALORANT-Win64-Shipping.exe")
+            .expect("Valorant present in demo")
+            .pid;
+        let vgc_pid = snap
+            .processes
+            .iter()
+            .find(|p| p.name == "vgc.exe")
+            .expect("vgc present in demo")
+            .pid;
+
+        // Valorant accepts BOTH CpuSet and Affinity cleanly without any "Protected" error!
+        let cpuset_res = backend
+            .apply_core_mask(
+                &[val_pid],
+                "VALORANT-Win64-Shipping.exe",
+                &[0, 1, 2, 3],
+                CoreRestrictionMode::CpuSet,
+                true,
+            )
+            .expect("Valorant CpuSet should succeed");
+        assert!(cpuset_res.contains("1 PIDs"));
+        assert!(!cpuset_res.to_ascii_lowercase().contains("protected"));
+
+        let affinity_res = backend
+            .apply_core_mask(
+                &[val_pid],
+                "VALORANT-Win64-Shipping.exe",
+                &[0, 2, 4, 6],
+                CoreRestrictionMode::Affinity,
+                true,
+            )
+            .expect("Valorant Affinity should succeed");
+        assert!(affinity_res.contains("1 PIDs"));
+        assert!(!affinity_res.to_ascii_lowercase().contains("protected"));
+
+        // vgc.exe also accepts both CpuSet and Affinity cleanly!
+        let vgc_res = backend
+            .apply_core_mask(
+                &[vgc_pid],
+                "vgc.exe",
+                &[8, 9],
+                CoreRestrictionMode::Affinity,
+                false,
+            )
+            .expect("vgc Affinity should succeed");
+        assert!(vgc_res.contains("1 PIDs"));
     }
 }

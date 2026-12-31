@@ -20,8 +20,6 @@ pub struct DashboardState {
     pub custom_ram_pct: f32,
     pub custom_cpu_pct: f32,
     pub last_profile_id: String,
-    pub game_custom_picker_open: bool,
-    pub game_custom_draft: Vec<usize>,
     pub open_app_custom_pickers: BTreeSet<String>,
     pub app_custom_drafts: BTreeMap<String, Vec<usize>>,
 }
@@ -37,17 +35,10 @@ impl Default for DashboardState {
             custom_ram_pct: 8.0,
             custom_cpu_pct: 10.0,
             last_profile_id: String::new(),
-            game_custom_picker_open: false,
-            game_custom_draft: Vec::new(),
             open_app_custom_pickers: BTreeSet::new(),
             app_custom_drafts: BTreeMap::new(),
         }
     }
-}
-
-enum GameCoreAction {
-    AssignMask(Option<String>, CoreRestrictionMode),
-    SetCustomCores(Vec<usize>, CoreRestrictionMode),
 }
 
 enum AppCoreAction {
@@ -71,6 +62,25 @@ fn format_custom_cores_label(cores: &[usize]) -> String {
     }
 }
 
+fn find_app_status<'a>(
+    statuses: &'a [AppRuntimeStatus],
+    rule: &AppBudgetRule,
+) -> Option<&'a AppRuntimeStatus> {
+    statuses
+        .iter()
+        .find(|s| {
+            s.cpu_cap_pct.is_some()
+                && (s.app_name.eq_ignore_ascii_case(&rule.app_name)
+                    || s.exe_name.eq_ignore_ascii_case(&rule.exe_name))
+        })
+        .or_else(|| {
+            statuses.iter().skip(1).find(|s| {
+                s.app_name.eq_ignore_ascii_case(&rule.app_name)
+                    || s.exe_name.eq_ignore_ascii_case(&rule.exe_name)
+            })
+        })
+}
+
 /// Renders the complete Live Allocation Dashboard tab.
 pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut DashboardState) {
     let snapshot = engine.snapshot().clone();
@@ -80,22 +90,18 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
     let auto_activated = engine.is_auto_activated();
     let high_perf_active = engine.is_high_performance_power_active();
     let profile_snapshot = engine.active_profile().clone();
+    let core_rule_count = engine.process_core_rules().len();
 
     if state.last_profile_id != profile_snapshot.id {
         state.last_profile_id = profile_snapshot.id.clone();
-        state.game_custom_picker_open = false;
-        state.game_custom_draft.clear();
         state.open_app_custom_pickers.clear();
         state.app_custom_drafts.clear();
     }
 
     let total_ram_bytes = snapshot.total_ram_bytes.max(1);
     let total_ram_mb = total_ram_bytes as f64 / (1024.0 * 1024.0);
-    let game_display = if profile_snapshot.target_game_display_name.trim().is_empty() {
-        profile_snapshot.target_game_exe.clone()
-    } else {
-        profile_snapshot.target_game_display_name.clone()
-    };
+    let total_cpu_pct = widgets::sanitize_non_negative_f32(snapshot.total_cpu_pct);
+    let used_ram_pct = widgets::sanitize_pct(snapshot.used_ram_pct());
 
     egui::ScrollArea::vertical()
         .id_salt("dashboard_scroll")
@@ -103,26 +109,33 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
 
-            // 1. Honest OS Reality Callout Banner (collapsible info strip)
+            // 1. Collapsible How-It-Works info strip
             render_how_it_works_banner(ui, state);
 
             // 2. Live Telemetry KPI Strip (4 compact tactical tiles)
-            let game_status = app_statuses.first();
-            let game_running = snapshot.active_game_detected.is_some();
-            let game_live_ram_pct = game_status.map(|s| s.current_ram_pct).unwrap_or(0.0);
-            let game_live_ram_gb = game_status
-                .map(|s| s.current_ram_mb / 1024.0)
-                .unwrap_or(0.0);
-            let game_target_gb =
-                (total_ram_mb * (profile_snapshot.game_ram_target_pct as f64 / 100.0)) / 1024.0;
-            let allocated_pct = profile_snapshot.allocated_total_ram_pct();
-            let remaining_pool_pct = profile_snapshot.budget_remaining_pct();
+            let enabled_apps: Vec<&AppBudgetRule> = profile_snapshot
+                .background_apps
+                .iter()
+                .filter(|r| r.enabled)
+                .collect();
+            let mut running_apps_count = 0usize;
+            let mut managed_live_ram_mb = 0.0_f64;
+            for rule in &enabled_apps {
+                if let Some(st) = find_app_status(&app_statuses, rule) {
+                    if !st.pids.is_empty() {
+                        running_apps_count += 1;
+                    }
+                    managed_live_ram_mb += st.current_ram_mb.max(0.0);
+                }
+            }
+            let allocated_pct: f32 = enabled_apps.iter().map(|r| r.ram_budget_pct).sum();
+            let remaining_pool_pct = profile_snapshot.target_ram_total_pct - allocated_pct;
 
             ui.columns(4, |cols| {
                 widgets::metric_tile(
                     &mut cols[0],
                     "SYSTEM RAM",
-                    &format!("{:.1}%", snapshot.used_ram_pct()),
+                    &format!("{:.1}%", used_ram_pct),
                     &format!(
                         "{:.1} / {:.1} GB used",
                         snapshot.used_ram_gb(),
@@ -131,32 +144,24 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     theme::ACCENT_CYAN,
                 );
 
-                let (game_val, game_sub, game_accent) = if game_running {
-                    (
-                        format!("{:.1}% RAM", game_live_ram_pct),
-                        format!(
-                            "{} live ({:.2} GB / {:.1} GB target)",
-                            game_display, game_live_ram_gb, game_target_gb
-                        ),
-                        theme::ACCENT_GAME,
-                    )
-                } else {
-                    (
-                        "Standby".to_string(),
-                        format!(
-                            "Waiting for {} ({:.0}% reserved)",
-                            profile_snapshot.target_game_exe,
-                            profile_snapshot.game_ram_target_pct
-                        ),
-                        theme::TEXT_MUTED,
-                    )
-                };
+                let (apps_val, apps_sub, apps_accent) = (
+                    format!("{} / {} running", running_apps_count, enabled_apps.len()),
+                    format!(
+                        "{:.0} MB managed RAM  |  {} core rules",
+                        managed_live_ram_mb, core_rule_count
+                    ),
+                    if running_apps_count > 0 {
+                        theme::STATUS_OK
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                );
                 widgets::metric_tile(
                     &mut cols[1],
-                    "TARGET GAME",
-                    &game_val,
-                    &game_sub,
-                    game_accent,
+                    "MANAGED APPS",
+                    &apps_val,
+                    &apps_sub,
+                    apps_accent,
                 );
 
                 let pool_accent = if remaining_pool_pct < -0.1 {
@@ -175,19 +180,20 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                 } else {
                     format!(
                         "Target pool {:.0}%  |  {:.1}% buffer",
-                        profile_snapshot.target_ram_total_pct, remaining_pool_pct
+                        profile_snapshot.target_ram_total_pct,
+                        widgets::sanitize_non_negative_f32(remaining_pool_pct)
                     )
                 };
                 widgets::metric_tile(
                     &mut cols[2],
                     "ACTIVE BUDGET POOL",
-                    &format!("{:.1}%", allocated_pct),
+                    &format!("{:.1}%", widgets::sanitize_non_negative_f32(allocated_pct)),
                     &pool_sub,
                     pool_accent,
                 );
 
                 let cpu_sub = format!(
-                    "{} game / {} bg cores{}",
+                    "{} primary / {} bg cores{}",
                     core_partition.game_cores.len(),
                     core_partition.background_cores.len(),
                     if high_perf_active {
@@ -201,7 +207,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                 widgets::metric_tile(
                     &mut cols[3],
                     "CPU LOAD & SPLIT",
-                    &format!("{:.1}%", snapshot.total_cpu_pct),
+                    &format!("{:.1}%", total_cpu_pct),
                     &cpu_sub,
                     if enforcement_active {
                         theme::ACCENT_SPOTIFY
@@ -218,7 +224,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     ui,
                     "Live Resource Allocation & Core Partition",
                     Some(if enforcement_active {
-                        "Enforcement ACTIVE — background apps capped & isolated"
+                        "Enforcement ACTIVE — configured app limits & core masks applied"
                     } else {
                         "Previewing configured budgets — click ENGAGE BUDGET to enforce"
                     }),
@@ -227,56 +233,20 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                 // Build RAM stacked segments
                 let mut ram_segments: Vec<BarSegment> = Vec::new();
 
-                // Target game live usage + optional reserved headroom slice
-                let game_budget_pct = profile_snapshot.game_ram_target_pct.max(0.0);
-                let game_live_pct = game_live_ram_pct.max(0.0);
-                if game_live_pct > 0.05 {
-                    ram_segments.push(BarSegment {
-                        label: game_display.clone(),
-                        pct: game_live_pct,
-                        color: theme::ACCENT_GAME,
-                        detail: format!(
-                            "Live usage: {:.0} MB ({:.1}%)\nReserved headroom target: {:.0} MB ({:.1}%)",
-                            game_status.map(|s| s.current_ram_mb).unwrap_or(0.0),
-                            game_live_pct,
-                            total_ram_mb * (game_budget_pct as f64 / 100.0),
-                            game_budget_pct
-                        ),
-                        is_budget_headroom: false,
-                    });
-                }
-                if game_budget_pct > game_live_pct + 0.2 {
-                    let headroom_delta = game_budget_pct - game_live_pct;
-                    ram_segments.push(BarSegment {
-                        label: format!("{} Headroom", game_display),
-                        pct: headroom_delta,
-                        color: theme::ACCENT_GAME,
-                        detail: format!(
-                            "Unclaimed reserved headroom for {}\nTarget: {:.1}% ({:.0} MB) | Live: {:.1}%",
-                            game_display,
-                            game_budget_pct,
-                            total_ram_mb * (game_budget_pct as f64 / 100.0),
-                            game_live_pct
-                        ),
-                        is_budget_headroom: true,
-                    });
-                }
-
-                // Managed background apps
-                let mut bg_live_ram_sum: f32 = 0.0;
+                // Managed apps
+                let mut managed_live_ram_sum: f32 = 0.0;
                 for (idx, rule) in profile_snapshot.background_apps.iter().enumerate() {
                     if !rule.enabled {
                         continue;
                     }
                     let accent = theme::app_accent_color(&rule.app_name, &rule.exe_name, idx);
-                    let status = app_statuses.iter().skip(1).find(|s| {
-                        s.app_name.eq_ignore_ascii_case(&rule.app_name)
-                            || s.exe_name.eq_ignore_ascii_case(&rule.exe_name)
-                    });
-                    let live_pct = status.map(|s| s.current_ram_pct).unwrap_or(0.0);
-                    let live_mb = status.map(|s| s.current_ram_mb).unwrap_or(0.0);
+                    let status = find_app_status(&app_statuses, rule);
+                    let live_pct = widgets::sanitize_pct(
+                        status.map(|s| s.current_ram_pct).unwrap_or(0.0),
+                    );
+                    let live_mb = status.map(|s| s.current_ram_mb.max(0.0)).unwrap_or(0.0);
                     let budget_mb = total_ram_mb * (rule.ram_budget_pct as f64 / 100.0);
-                    bg_live_ram_sum += live_pct;
+                    managed_live_ram_sum += live_pct;
 
                     if live_pct > 0.05 {
                         ram_segments.push(BarSegment {
@@ -293,7 +263,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                         // Show faint reserved slice so the user sees the configured budget slot even when app is idle
                         ram_segments.push(BarSegment {
                             label: format!("{} (Cap)", rule.app_name),
-                            pct: rule.ram_budget_pct.max(0.0),
+                            pct: widgets::sanitize_non_negative_f32(rule.ram_budget_pct),
                             color: accent,
                             detail: format!(
                                 "{} is currently idle / not running\nConfigured RAM Budget: {:.0} MB ({:.1}%)\nCPU Hard Cap: {:.0}%",
@@ -305,9 +275,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                 }
 
                 // Other / OS processes
-                let total_used_pct = snapshot.used_ram_pct();
-                let managed_live_pct = game_live_pct + bg_live_ram_sum;
-                let other_system_pct = (total_used_pct - managed_live_pct).max(0.0);
+                let other_system_pct = (used_ram_pct - managed_live_ram_sum).max(0.0);
                 if other_system_pct > 0.2 {
                     let other_gb =
                         snapshot.total_ram_gb() * (other_system_pct as f64 / 100.0);
@@ -336,7 +304,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     "{:.1} / {:.1} GB used  |  Allocated: {:.1}% / {:.0}% pool",
                     snapshot.used_ram_gb(),
                     snapshot.total_ram_gb(),
-                    allocated_pct,
+                    widgets::sanitize_non_negative_f32(allocated_pct),
                     profile_snapshot.target_ram_total_pct
                 );
                 widgets::draw_stacked_allocation_bar(
@@ -353,34 +321,15 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                 let mut cpu_segments: Vec<BarSegment> = Vec::new();
                 let mut managed_cpu_sum: f32 = 0.0;
 
-                if let Some(gs) = game_status {
-                    if gs.current_cpu_pct > 0.1 {
-                        managed_cpu_sum += gs.current_cpu_pct;
-                        cpu_segments.push(BarSegment {
-                            label: game_display.clone(),
-                            pct: gs.current_cpu_pct,
-                            color: theme::ACCENT_GAME,
-                            detail: format!(
-                                "{} live CPU: {:.1}%\nAssigned {} primary logical cores",
-                                game_display,
-                                gs.current_cpu_pct,
-                                core_partition.game_cores.len()
-                            ),
-                            is_budget_headroom: false,
-                        });
-                    }
-                }
-
                 for (idx, rule) in profile_snapshot.background_apps.iter().enumerate() {
                     if !rule.enabled {
                         continue;
                     }
                     let accent = theme::app_accent_color(&rule.app_name, &rule.exe_name, idx);
-                    let status = app_statuses.iter().skip(1).find(|s| {
-                        s.app_name.eq_ignore_ascii_case(&rule.app_name)
-                            || s.exe_name.eq_ignore_ascii_case(&rule.exe_name)
-                    });
-                    let cpu_pct = status.map(|s| s.current_cpu_pct).unwrap_or(0.0);
+                    let status = find_app_status(&app_statuses, rule);
+                    let cpu_pct = widgets::sanitize_non_negative_f32(
+                        status.map(|s| s.current_cpu_pct).unwrap_or(0.0),
+                    );
                     if cpu_pct > 0.1 {
                         managed_cpu_sum += cpu_pct;
                         cpu_segments.push(BarSegment {
@@ -399,7 +348,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     }
                 }
 
-                let other_cpu = (snapshot.total_cpu_pct - managed_cpu_sum).max(0.0);
+                let other_cpu = (total_cpu_pct - managed_cpu_sum).max(0.0);
                 if other_cpu > 0.2 {
                     cpu_segments.push(BarSegment {
                         label: "OS & Other".to_string(),
@@ -415,7 +364,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     "Live CPU Utilization (0% – 100%)",
                     &format!(
                         "{:.1}% total CPU across {} logical cores",
-                        snapshot.total_cpu_pct, snapshot.logical_cores
+                        total_cpu_pct, snapshot.logical_cores
                     ),
                     &cpu_segments,
                     &[],
@@ -427,7 +376,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                 widgets::draw_cpu_core_map(
                     ui,
                     &core_partition,
-                    &game_display,
+                    "Primary",
                     enforcement_active,
                 );
             });
@@ -447,7 +396,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                         let btn_label = if state.show_add_app_picker {
                             "Close App Picker"
                         } else {
-                            "+ Add Background App"
+                            "+ Add App"
                         };
                         let btn = egui::Button::new(
                             RichText::new(btn_label)
@@ -469,35 +418,9 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     render_add_app_picker(ui, engine, &snapshot, state);
                 }
 
-                // Target Game Card (Protected / Headroom Target + CPU Set Core Mask / Custom Cores)
+                // First-class customizable App Rule Cards
                 let core_masks: Vec<CoreMask> = engine.core_masks().to_vec();
-                let allow_game_cpuset = engine.settings().allow_cpu_set_on_games;
-                let game_core_action = render_target_game_card(
-                    ui,
-                    &profile_snapshot,
-                    game_status,
-                    total_ram_mb,
-                    &core_partition,
-                    &core_masks,
-                    &snapshot.cpu_topology,
-                    &snapshot.per_core_usage,
-                    allow_game_cpuset,
-                    state,
-                );
                 let mut any_core_change = false;
-                if let Some(action) = game_core_action {
-                    match action {
-                        GameCoreAction::AssignMask(new_mask_id, new_mode) => {
-                            engine.assign_game_core_mask(new_mask_id, new_mode);
-                        }
-                        GameCoreAction::SetCustomCores(cores, new_mode) => {
-                            engine.set_game_custom_cores(cores, new_mode);
-                        }
-                    }
-                    any_core_change = true;
-                }
-
-                // Background App Rule Cards
                 let mut remove_index: Option<usize> = None;
                 let mut any_rule_changed = false;
                 let mut pending_app_core_actions: Vec<AppCoreAction> = Vec::new();
@@ -508,7 +431,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                         theme::inner_card_frame().show(ui, |ui| {
                             ui.label(
                                 RichText::new(
-                                    "No background apps configured in this profile. Click \"+ Add Background App\" to cap Spotify, Discord, Chrome, OBS, or any running process.",
+                                    "No apps configured in this profile. Click \"+ Add App\" to customize Valorant, Spotify, Discord, Chrome, OBS, or any running process.",
                                 )
                                 .color(theme::TEXT_MUTED),
                             );
@@ -518,12 +441,9 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Dashboa
                     for (idx, rule) in profile.background_apps.iter_mut().enumerate() {
                         let accent =
                             theme::app_accent_color(&rule.app_name, &rule.exe_name, idx);
-                        let runtime = app_statuses.iter().skip(1).find(|s| {
-                            s.app_name.eq_ignore_ascii_case(&rule.app_name)
-                                || s.exe_name.eq_ignore_ascii_case(&rule.exe_name)
-                        });
+                        let runtime = find_app_status(&app_statuses, rule);
 
-                        let (changed, requested_remove, core_action) = render_background_app_card(
+                        let (changed, requested_remove, core_action) = render_app_card(
                             ui,
                             idx,
                             rule,
@@ -602,14 +522,14 @@ fn render_how_it_works_banner(ui: &mut egui::Ui, state: &mut DashboardState) {
                 state.show_how_it_works = !state.show_how_it_works;
             }
             ui.label(
-                RichText::new("How System Budgeter Works (Honest Windows & Anti-Cheat Model)")
+                RichText::new("How System Budgeter Works")
                     .size(12.5)
                     .strong()
                     .color(theme::TEXT_PRIMARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Zero Injection  |  Job Objects + Affinity + EcoQoS + Working-Set Trim")
+                    RichText::new("CPU Sets + Hard Affinity  |  Job Object CPU Caps  |  EcoQoS  |  Working-Set RAM")
                         .size(11.0)
                         .color(theme::ACCENT_CYAN),
                 );
@@ -620,7 +540,7 @@ fn render_how_it_works_banner(ui: &mut egui::Ui, state: &mut DashboardState) {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "How System Budgeter Works: Windows apps only claim RAM they request, and Riot Vanguard protects Valorant's process. System Budgeter guarantees Valorant gets uncontested RAM & CPU headroom by hard-capping CPU %, pinning cores, enabling EcoQoS, and trimming excess working-set RAM on Spotify, Discord, and background apps.",
+                    "Customize any running application with per-core Windows CPU Sets (soft scheduler hints) or Hard Affinity, hard Job Object CPU % caps, process priority, EcoQoS Efficiency Mode, and soft working-set RAM budgets — with automatic restore on exit.",
                 )
                 .size(12.0)
                 .color(theme::TEXT_SECONDARY),
@@ -630,383 +550,7 @@ fn render_how_it_works_banner(ui: &mut egui::Ui, state: &mut DashboardState) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_target_game_card(
-    ui: &mut egui::Ui,
-    profile: &crate::models::ResourceProfile,
-    game_status: Option<&AppRuntimeStatus>,
-    total_ram_mb: f64,
-    core_partition: &crate::models::CorePartition,
-    core_masks: &[CoreMask],
-    topology: &CpuTopology,
-    per_core_usage: &[f32],
-    allow_game_cpuset: bool,
-    state: &mut DashboardState,
-) -> Option<GameCoreAction> {
-    let target_ram_mb = total_ram_mb * (profile.game_ram_target_pct as f64 / 100.0);
-    let live_ram_mb = game_status.map(|s| s.current_ram_mb).unwrap_or(0.0);
-    let live_ram_pct = game_status.map(|s| s.current_ram_pct).unwrap_or(0.0);
-    let live_cpu_pct = game_status.map(|s| s.current_cpu_pct).unwrap_or(0.0);
-    let status_kind = game_status.map(|s| s.status).unwrap_or(AppStatusKind::Idle);
-    let notes = game_status.map(|s| s.notes.as_str()).unwrap_or("");
-    let is_vanguard = profile
-        .target_game_exe
-        .to_ascii_lowercase()
-        .contains("valorant");
-
-    let has_custom_cores = !profile.game_custom_core_indices.is_empty();
-    let custom_summary = format_custom_cores_label(&profile.game_custom_core_indices);
-    let mut chosen_mask = profile.game_core_mask_id.clone();
-    let mut chosen_mode = profile.game_core_mode;
-    let mut pending_action: Option<GameCoreAction> = None;
-
-    let seed_game_draft = || -> Vec<usize> {
-        if !profile.game_custom_core_indices.is_empty() {
-            profile.game_custom_core_indices.clone()
-        } else if let Some(mask) = profile
-            .game_core_mask_id
-            .as_deref()
-            .and_then(|id| core_masks.iter().find(|m| m.id == id))
-        {
-            mask.core_indices.clone()
-        } else if !core_partition.game_cores.is_empty() {
-            core_partition.game_cores.clone()
-        } else {
-            topology.all_core_indices()
-        }
-    };
-
-    let frame_resp = egui::Frame::none()
-        .fill(theme::with_alpha(theme::ACCENT_GAME, 16))
-        .stroke(Stroke::new(
-            1.0_f32,
-            theme::with_alpha(theme::ACCENT_GAME, 95),
-        ))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 7.0;
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let game_title = if profile.target_game_display_name.trim().is_empty() {
-                    &profile.target_game_exe
-                } else {
-                    &profile.target_game_display_name
-                };
-                ui.label(
-                    RichText::new(format!("TARGET GAME  {}", game_title))
-                        .size(13.5)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new(&profile.target_game_exe)
-                        .monospace()
-                        .size(11.5)
-                        .color(theme::TEXT_MUTED),
-                );
-                widgets::app_status_badge(ui, status_kind, notes, is_vanguard);
-
-                let applied_label = if has_custom_cores {
-                    Some(custom_summary.as_str())
-                } else {
-                    game_status.and_then(|s| s.applied_core_mask_label.as_deref())
-                };
-                let applied_mode = game_status
-                    .map(|s| s.applied_core_mode)
-                    .unwrap_or(profile.game_core_mode);
-                widgets::core_mode_badge(ui, applied_mode, applied_label);
-            });
-
-            // Dedicated telemetry sub-row so badges and metrics never collide at any window width
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Reserved Headroom: {:.1}% ({:.0} MB)  |  Live: {:.0} MB ({:.1}%)  |  CPU: {:.1}%  |  {} Primary Cores",
-                        profile.game_ram_target_pct,
-                        target_ram_mb,
-                        live_ram_mb,
-                        live_ram_pct,
-                        live_cpu_pct,
-                        core_partition.game_cores.len()
-                    ))
-                    .monospace()
-                    .size(11.5)
-                    .color(theme::TEXT_SECONDARY),
-                );
-            });
-
-            // Controls row: Cores: [Mask] / Custom... + CPU Set mode selector
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
-                ui.label(
-                    RichText::new("Cores:")
-                        .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
-                );
-
-                let current_cores_text = if has_custom_cores {
-                    custom_summary.as_str()
-                } else {
-                    chosen_mask
-                        .as_deref()
-                        .and_then(|id| {
-                            core_masks
-                                .iter()
-                                .find(|m| m.id == id)
-                                .map(|m| m.name.as_str())
-                        })
-                        .unwrap_or("None (OS Default)")
-                };
-
-                egui::ComboBox::from_id_salt("dashboard_target_game_core_mask")
-                    .selected_text(RichText::new(current_cores_text).size(12.0))
-                    .width(190.0)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(
-                                !has_custom_cores && chosen_mask.is_none(),
-                                "None (OS Default)",
-                            )
-                            .clicked()
-                        {
-                            chosen_mask = None;
-                            state.game_custom_picker_open = false;
-                            pending_action =
-                                Some(GameCoreAction::AssignMask(None, chosen_mode));
-                        }
-                        for mask in core_masks {
-                            let is_sel =
-                                !has_custom_cores && chosen_mask.as_deref() == Some(mask.id.as_str());
-                            if ui
-                                .selectable_label(
-                                    is_sel,
-                                    format!("{} ({}c)", mask.name, mask.core_indices.len()),
-                                )
-                                .clicked()
-                            {
-                                chosen_mask = Some(mask.id.clone());
-                                let eff_mode = if chosen_mode == CoreRestrictionMode::None {
-                                    CoreRestrictionMode::CpuSet
-                                } else {
-                                    chosen_mode
-                                };
-                                state.game_custom_picker_open = false;
-                                pending_action =
-                                    Some(GameCoreAction::AssignMask(Some(mask.id.clone()), eff_mode));
-                            }
-                        }
-                        ui.separator();
-                        if ui
-                            .selectable_label(
-                                has_custom_cores || state.game_custom_picker_open,
-                                "Custom... (Pick Cores)",
-                            )
-                            .clicked()
-                        {
-                            if !state.game_custom_picker_open {
-                                state.game_custom_draft = seed_game_draft();
-                            }
-                            state.game_custom_picker_open = true;
-                        }
-                    });
-
-                // Direct Custom... toggle button next to mask dropdown
-                let custom_btn_active = has_custom_cores || state.game_custom_picker_open;
-                let custom_btn_label = if state.game_custom_picker_open {
-                    "Custom... [-]"
-                } else {
-                    "Custom... [+]"
-                };
-                let custom_btn = egui::Button::new(
-                    RichText::new(custom_btn_label)
-                        .size(11.5)
-                        .strong()
-                        .color(if custom_btn_active {
-                            theme::ACCENT_CYAN
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }),
-                )
-                .fill(if custom_btn_active {
-                    theme::with_alpha(theme::ACCENT_CYAN, 26)
-                } else {
-                    theme::BG_SURFACE
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if custom_btn_active {
-                        theme::with_alpha(theme::ACCENT_CYAN, 150)
-                    } else {
-                        theme::BORDER_STRONG
-                    },
-                ))
-                .rounding(Rounding::same(5.0));
-
-                if ui
-                    .add(custom_btn)
-                    .on_hover_text("Pick exact logical cores for this game (CPU Set Setter style)")
-                    .clicked()
-                {
-                    if !state.game_custom_picker_open {
-                        state.game_custom_draft = seed_game_draft();
-                        state.game_custom_picker_open = true;
-                    } else {
-                        state.game_custom_picker_open = false;
-                    }
-                }
-
-                if has_custom_cores {
-                    ui.label(
-                        RichText::new(&custom_summary)
-                            .monospace()
-                            .size(11.5)
-                            .strong()
-                            .color(theme::ACCENT_CYAN),
-                    );
-                }
-
-                ui.label(
-                    RichText::new("Mode:")
-                        .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
-                );
-                egui::ComboBox::from_id_salt("dashboard_target_game_core_mode")
-                    .selected_text(RichText::new(chosen_mode.label()).size(12.0))
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        let mut mode_changed = false;
-                        if ui
-                            .selectable_value(
-                                &mut chosen_mode,
-                                CoreRestrictionMode::CpuSet,
-                                "CPU Set (Safe)",
-                            )
-                            .changed()
-                        {
-                            mode_changed = true;
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut chosen_mode,
-                                CoreRestrictionMode::None,
-                                "Unrestricted",
-                            )
-                            .changed()
-                        {
-                            mode_changed = true;
-                        }
-                        if !profile.anti_cheat_safe_mode
-                            && !has_custom_cores
-                            && ui
-                                .selectable_value(
-                                    &mut chosen_mode,
-                                    CoreRestrictionMode::Affinity,
-                                    "Hard Affinity",
-                                )
-                                .changed()
-                        {
-                            mode_changed = true;
-                        }
-                        if mode_changed {
-                            if has_custom_cores {
-                                pending_action = Some(GameCoreAction::SetCustomCores(
-                                    profile.game_custom_core_indices.clone(),
-                                    chosen_mode,
-                                ));
-                            } else {
-                                pending_action = Some(GameCoreAction::AssignMask(
-                                    chosen_mask.clone(),
-                                    chosen_mode,
-                                ));
-                            }
-                        }
-                    });
-
-                if !allow_game_cpuset {
-                    ui.label(
-                        RichText::new("(Game CPU Set hints off in Settings — background isolation only)")
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                }
-            });
-
-            // Inline custom core picker for the target game
-            if state.game_custom_picker_open {
-                egui::Frame::none()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        theme::with_alpha(theme::ACCENT_CYAN, 110),
-                    ))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 7.0;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Custom Game Cores (CPU Set)  —  {}",
-                                    format_custom_cores_label(&state.game_custom_draft)
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .strong()
-                                .color(theme::ACCENT_CYAN),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Done").clicked() {
-                                    state.game_custom_picker_open = false;
-                                }
-                                if has_custom_cores && ui.small_button("Clear Custom").clicked() {
-                                    state.game_custom_draft.clear();
-                                    state.game_custom_picker_open = false;
-                                    pending_action = Some(GameCoreAction::SetCustomCores(
-                                        Vec::new(),
-                                        profile.game_core_mode,
-                                    ));
-                                }
-                            });
-                        });
-
-                        if widgets::core_picker(
-                            ui,
-                            ("dash_game_custom_cores", &profile.id),
-                            topology,
-                            per_core_usage,
-                            &mut state.game_custom_draft,
-                        ) {
-                            let eff_mode = if state.game_custom_draft.is_empty() {
-                                CoreRestrictionMode::None
-                            } else {
-                                CoreRestrictionMode::CpuSet
-                            };
-                            pending_action = Some(GameCoreAction::SetCustomCores(
-                                state.game_custom_draft.clone(),
-                                eff_mode,
-                            ));
-                        }
-                    });
-            }
-        });
-
-    let rect = frame_resp.response.rect;
-    ui.painter().rect_filled(
-        egui::Rect::from_min_max(
-            egui::Pos2::new(rect.left() + 1.0, rect.top() + 5.0),
-            egui::Pos2::new(rect.left() + 4.0, rect.bottom() - 5.0),
-        ),
-        Rounding::same(2.0),
-        theme::ACCENT_GAME,
-    );
-
-    pending_action
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_background_app_card(
+fn render_app_card(
     ui: &mut egui::Ui,
     idx: usize,
     rule: &mut AppBudgetRule,
@@ -1024,9 +568,10 @@ fn render_background_app_card(
     let mut core_action: Option<AppCoreAction> = None;
 
     let budget_mb = total_ram_mb * (rule.ram_budget_pct as f64 / 100.0);
-    let live_ram_mb = runtime.map(|s| s.current_ram_mb).unwrap_or(0.0);
-    let live_ram_pct = runtime.map(|s| s.current_ram_pct).unwrap_or(0.0);
-    let live_cpu_pct = runtime.map(|s| s.current_cpu_pct).unwrap_or(0.0);
+    let live_ram_mb = runtime.map(|s| s.current_ram_mb.max(0.0)).unwrap_or(0.0);
+    let live_ram_pct = widgets::sanitize_pct(runtime.map(|s| s.current_ram_pct).unwrap_or(0.0));
+    let live_cpu_pct =
+        widgets::sanitize_non_negative_f32(runtime.map(|s| s.current_cpu_pct).unwrap_or(0.0));
     let pid_count = runtime.map(|s| s.pids.len()).unwrap_or(0);
     let status_kind = runtime.map(|s| s.status).unwrap_or(AppStatusKind::Idle);
     let notes = runtime.map(|s| s.notes.as_str()).unwrap_or("");
@@ -1102,7 +647,7 @@ fn render_background_app_card(
                 );
             }
 
-            widgets::app_status_badge(ui, status_kind, notes, false);
+            widgets::app_status_badge(ui, status_kind, notes);
 
             let badge_label = if has_custom_cores {
                 Some(custom_summary.as_str())
@@ -1177,14 +722,14 @@ fn render_background_app_card(
                 );
                 let did_change = theme::add_accent_slider(
                     ui,
-                    egui::Slider::new(&mut rule.ram_budget_pct, 1.0..=50.0)
+                    egui::Slider::new(&mut rule.ram_budget_pct, 1.0..=85.0)
                         .step_by(0.5)
                         .suffix("%"),
                     accent,
                     slider_w,
                 )
                 .on_hover_text(
-                    "Soft working-set RAM ceiling (% of total system RAM) for this background app",
+                    "Soft working-set RAM ceiling (% of total system RAM) for this application",
                 )
                 .changed();
                 let updated_mb = total_ram_mb * (rule.ram_budget_pct as f64 / 100.0);
@@ -1628,7 +1173,7 @@ fn render_add_app_picker(
     theme::callout_frame(theme::ACCENT_DISCORD).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(
-            RichText::new("Add Background Application from Running Processes or Custom Executable")
+            RichText::new("Add Application from Running Processes or Custom Executable")
                 .size(13.0)
                 .strong()
                 .color(theme::TEXT_PRIMARY),
@@ -1643,8 +1188,8 @@ fn render_add_app_picker(
             );
             ui.add(
                 egui::TextEdit::singleline(&mut state.custom_app_name)
-                    .hint_text("e.g. OBS Studio")
-                    .desired_width(120.0),
+                    .hint_text("e.g. Valorant or OBS")
+                    .desired_width(130.0),
             );
             ui.label(
                 RichText::new("Exe:")
@@ -1653,8 +1198,8 @@ fn render_add_app_picker(
             );
             ui.add(
                 egui::TextEdit::singleline(&mut state.custom_exe_name)
-                    .hint_text("e.g. obs64.exe")
-                    .desired_width(135.0),
+                    .hint_text("e.g. VALORANT-Win64-Shipping.exe")
+                    .desired_width(190.0),
             );
             ui.label(
                 RichText::new("RAM %:")
@@ -1663,7 +1208,7 @@ fn render_add_app_picker(
             );
             ui.add(
                 egui::DragValue::new(&mut state.custom_ram_pct)
-                    .range(1.0..=50.0)
+                    .range(1.0..=85.0)
                     .speed(0.5)
                     .suffix("%"),
             );
@@ -1707,10 +1252,10 @@ fn render_add_app_picker(
                         enabled: true,
                         ram_budget_pct: state.custom_ram_pct,
                         cpu_cap_pct: state.custom_cpu_pct,
-                        pin_to_background_cores: true,
-                        efficiency_mode: true,
-                        priority_class: PriorityClass::BelowNormal,
-                        trim_working_set: true,
+                        pin_to_background_cores: false,
+                        efficiency_mode: false,
+                        priority_class: PriorityClass::Normal,
+                        trim_working_set: false,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
                         custom_core_indices: Vec::new(),
@@ -1723,7 +1268,7 @@ fn render_add_app_picker(
 
         ui.add(egui::Separator::default().spacing(2.0));
 
-        // Live running-process picker
+        // Live running-process picker (every process selectable — zero artificial lockouts)
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Live Running Processes:")
@@ -1733,8 +1278,8 @@ fn render_add_app_picker(
             );
             ui.add(
                 egui::TextEdit::singleline(&mut state.process_search)
-                    .hint_text("Filter processes (chrome, obs, spotify, steam...)")
-                    .desired_width(260.0),
+                    .hint_text("Filter processes (valorant, chrome, obs, spotify, steam...)")
+                    .desired_width(290.0),
             );
         });
 
@@ -1744,7 +1289,6 @@ fn render_add_app_picker(
             ram_bytes: u64,
             cpu_pct: f32,
             count: usize,
-            anti_cheat_protected: bool,
         }
 
         let mut grouped: BTreeMap<String, AggProc> = BTreeMap::new();
@@ -1758,19 +1302,14 @@ fn render_add_app_picker(
                 ram_bytes: 0,
                 cpu_pct: 0.0,
                 count: 0,
-                anti_cheat_protected: false,
             });
             entry.ram_bytes = entry.ram_bytes.saturating_add(p.ram_bytes);
-            entry.cpu_pct += p.cpu_pct;
+            entry.cpu_pct += widgets::sanitize_non_negative_f32(p.cpu_pct);
             entry.count += 1;
-            if p.is_anti_cheat_protected {
-                entry.anti_cheat_protected = true;
-            }
         }
 
         let search_lower = state.process_search.trim().to_ascii_lowercase();
         let existing_rules = engine.active_profile().background_apps.clone();
-        let target_game_norm = normalize_exe_name(&engine.active_profile().target_game_exe);
 
         let mut rows: Vec<(String, AggProc)> = grouped
             .into_iter()
@@ -1788,12 +1327,12 @@ fn render_add_app_picker(
             .id_salt("running_process_picker_scroll")
             .max_height(180.0)
             .show(ui, |ui| {
-                for (norm, agg) in rows.iter().take(40) {
+                for (_norm, agg) in rows.iter().take(40) {
                     let already_added = existing_rules
                         .iter()
                         .any(|r| r.matches_process_name(&agg.display_exe));
-                    let is_target_game = *norm == target_game_norm;
                     let ram_mb = agg.ram_bytes as f64 / (1024.0 * 1024.0);
+                    let cpu_pct = widgets::sanitize_non_negative_f32(agg.cpu_pct);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1805,21 +1344,14 @@ fn render_add_app_picker(
                         ui.label(
                             RichText::new(format!(
                                 "{}x  |  {:.0} MB  |  {:.1}% CPU",
-                                agg.count, ram_mb, agg.cpu_pct
+                                agg.count, ram_mb, cpu_pct
                             ))
                             .size(11.5)
                             .color(theme::TEXT_MUTED),
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if agg.anti_cheat_protected || is_target_game {
-                                widgets::status_pill(
-                                    ui,
-                                    "Protected",
-                                    theme::ACCENT_GAME,
-                                    Some("Target game or anti-cheat process — cannot be throttled"),
-                                );
-                            } else if already_added {
+                            if already_added {
                                 ui.label(
                                     RichText::new("Already Managed")
                                         .size(11.5)
@@ -1837,10 +1369,10 @@ fn render_add_app_picker(
                                     enabled: true,
                                     ram_budget_pct: state.custom_ram_pct,
                                     cpu_cap_pct: state.custom_cpu_pct,
-                                    pin_to_background_cores: true,
-                                    efficiency_mode: true,
-                                    priority_class: PriorityClass::BelowNormal,
-                                    trim_working_set: true,
+                                    pin_to_background_cores: false,
+                                    efficiency_mode: false,
+                                    priority_class: PriorityClass::Normal,
+                                    trim_working_set: false,
                                     core_mask_id: None,
                                     core_mode: CoreRestrictionMode::CpuSet,
                                     custom_core_indices: Vec::new(),
@@ -1885,15 +1417,29 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_renders_cleanly_at_wide_and_narrow_widths_with_custom_pickers_open() {
+    fn cpu_percentage_sanitization_never_formats_negative_zero() {
+        let neg_zero = -0.0_f32;
+        assert_eq!(
+            format!("{:.1}%", widgets::sanitize_non_negative_f32(neg_zero)),
+            "0.0%"
+        );
+        assert_eq!(format!("{:.1}%", widgets::sanitize_pct(neg_zero)), "0.0%");
+        assert_eq!(
+            format!("{:.1}%", widgets::sanitize_non_negative_f32(-4.2)),
+            "0.0%"
+        );
+        assert_eq!(format!("{:.1}%", widgets::sanitize_pct(f32::NAN)), "0.0%");
+        assert_eq!(format!("{:.1}%", widgets::sanitize_pct(140.0)), "100.0%");
+    }
+
+    #[test]
+    fn dashboard_renders_cleanly_at_wide_and_narrow_widths_with_pickers_open() {
         let mut engine = AllocatorEngine::new(true);
         engine.tick();
-        engine.set_game_custom_cores(vec![0, 1, 2, 3, 4, 5, 8], CoreRestrictionMode::CpuSet);
         engine.set_app_custom_cores("Spotify.exe", vec![12, 13], CoreRestrictionMode::CpuSet);
 
         let mut state = DashboardState {
-            game_custom_picker_open: true,
-            game_custom_draft: vec![0, 1, 2, 3, 4, 5, 8],
+            show_add_app_picker: true,
             ..Default::default()
         };
         let spotify_key = normalize_exe_name("Spotify.exe");

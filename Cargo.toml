@@ -1,8 +1,8 @@
 [package]
 name = "system-budgeter"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
-description = "System Budgeter — Anti-cheat-safe Windows Game CPU & RAM Resource Budgeter with System Tray Mode & CPU Set Control"
+description = "System Budgeter — Windows CPU & RAM Resource Budgeter with System Tray Mode & Full Per-Process CPU Set / Affinity Control"
 license = "MIT"
 readme = "README.md"
 

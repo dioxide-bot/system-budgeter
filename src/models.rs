@@ -213,8 +213,8 @@ impl CoreMask {
 /// Persistent per-executable CPU core assignment rule (CPU Set Setter style).
 ///
 /// When `enabled == true`, the watchdog automatically applies `core_indices` using `mode`
-/// to every newly seen PID matching `exe_name`, regardless of whether budget enforcement
-/// is engaged. Anti-cheat services remain hard-blocked; games only permit `CpuSet` mode.
+/// (`CpuSet` or `Affinity`) to every newly seen PID matching `exe_name`, regardless of whether
+/// budget enforcement is engaged.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProcessCoreRule {
@@ -248,6 +248,17 @@ impl ProcessCoreRule {
             .map(normalize_exe_name)
             .filter(|pat| !pat.is_empty())
             .any(|pat| pat == proc_norm)
+    }
+}
+
+/// Normalizes a percentage to `0.0..=100.0`, eliminating `-0.0`, negative values, and `NaN`.
+pub fn sanitize_pct(val: f32) -> f32 {
+    if !val.is_finite() || val <= 0.0 {
+        0.0
+    } else if val > 100.0 {
+        100.0
+    } else {
+        val
     }
 }
 
@@ -300,9 +311,8 @@ pub struct AppSettings {
     pub start_with_windows: bool,
     /// Restore all core masks, priorities, EcoQoS, Job Objects, and power plans when exiting.
     pub clear_masks_on_exit: bool,
-    /// Allow applying low-privilege Windows CPU Sets (`SetProcessDefaultCpuSets` /
-    /// `SetThreadSelectedCpuSets`) to the target game when its mode is `CpuSet`.
-    /// Never injects memory; kernel anti-cheat services remain strictly blocked.
+    /// Legacy setting retained for v1/v2 `profiles.json` backward compatibility.
+    /// Per-process CPU Set and Hard Affinity controls are always available without artificial locks.
     pub allow_cpu_set_on_games: bool,
     /// Polling interval in milliseconds for the independent background watchdog thread.
     pub background_tick_ms: u64,
@@ -432,16 +442,17 @@ pub struct ResourceProfile {
     #[serde(default)]
     pub description: String,
     /// Target game executable (e.g. "VALORANT-Win64-Shipping.exe").
+    #[serde(default)]
     pub target_game_exe: String,
     /// Human-readable game name (e.g. "Valorant").
     #[serde(default)]
     pub target_game_display_name: String,
-    /// Total active RAM pool percentage budgeted across game + managed background apps (e.g. 45.0).
+    /// Total active RAM pool percentage budgeted across managed apps (e.g. 45.0).
     pub target_ram_total_pct: f32,
     /// Reserved RAM headroom percentage intended for the target game (e.g. 27.0).
     pub game_ram_target_pct: f32,
-    /// When true (default), NEVER open invasive handles on games or anti-cheat protected processes.
-    #[serde(default = "default_true")]
+    /// Legacy setting retained for v1/v2 `profiles.json` backward compatibility.
+    #[serde(default)]
     pub anti_cheat_safe_mode: bool,
     /// Automatically activate enforcement when `target_game_exe` is detected running.
     #[serde(default = "default_true")]
@@ -462,7 +473,7 @@ pub struct ResourceProfile {
     /// When non-empty, overrides `game_core_mask_id`.
     #[serde(default)]
     pub game_custom_core_indices: Vec<usize>,
-    /// Managed background applications to constrain while gaming.
+    /// Managed applications to constrain and customize.
     pub background_apps: Vec<AppBudgetRule>,
 }
 
@@ -483,7 +494,12 @@ impl ResourceProfile {
 
     /// Remaining unallocated percentage within `target_ram_total_pct` (negative if over-budget).
     pub fn budget_remaining_pct(&self) -> f32 {
-        self.target_ram_total_pct - self.allocated_total_ram_pct()
+        let rem = self.target_ram_total_pct - self.allocated_total_ram_pct();
+        if rem == 0.0 {
+            0.0
+        } else {
+            rem
+        }
     }
 
     /// Matches a process name against `target_game_exe`.
@@ -499,12 +515,12 @@ impl ResourceProfile {
             ResourceProfile {
                 id: "valorant-spotify-discord".to_string(),
                 name: "Valorant + Spotify + Discord".to_string(),
-                description: "45% active RAM budget: 27% headroom for Valorant, 9% RAM / 8% CPU cap for Spotify, 9% RAM / 10% CPU cap for Discord. Vanguard-safe with CPU Set core isolation.".to_string(),
+                description: "45% active RAM budget: 27% headroom for Valorant, 9% RAM / 8% CPU cap for Spotify, 9% RAM / 10% CPU cap for Discord with full CPU Set / Affinity core control.".to_string(),
                 target_game_exe: "VALORANT-Win64-Shipping.exe".to_string(),
                 target_game_display_name: "Valorant".to_string(),
                 target_ram_total_pct: 45.0,
                 game_ram_target_pct: 27.0,
-                anti_cheat_safe_mode: true,
+                anti_cheat_safe_mode: false,
                 auto_activate_on_game: true,
                 enable_high_performance_power: true,
                 reserved_game_cores: 0,
@@ -550,7 +566,7 @@ impl ResourceProfile {
                 target_game_display_name: "Counter-Strike 2".to_string(),
                 target_ram_total_pct: 55.0,
                 game_ram_target_pct: 35.0,
-                anti_cheat_safe_mode: true,
+                anti_cheat_safe_mode: false,
                 auto_activate_on_game: true,
                 enable_high_performance_power: true,
                 reserved_game_cores: 0,
@@ -596,7 +612,7 @@ impl ResourceProfile {
                 target_game_display_name: "Target Game".to_string(),
                 target_ram_total_pct: 60.0,
                 game_ram_target_pct: 36.0,
-                anti_cheat_safe_mode: true,
+                anti_cheat_safe_mode: false,
                 auto_activate_on_game: false,
                 enable_high_performance_power: false,
                 reserved_game_cores: 0,
@@ -659,7 +675,9 @@ pub struct ProcessInfo {
     pub name: String,
     pub ram_bytes: u64,
     pub cpu_pct: f32,
+    #[serde(default)]
     pub is_anti_cheat_protected: bool,
+    #[serde(default)]
     pub access_denied: bool,
 }
 
@@ -694,7 +712,7 @@ impl SystemSnapshot {
         if self.total_ram_bytes == 0 {
             return 0.0;
         }
-        (self.used_ram_bytes as f64 / self.total_ram_bytes as f64 * 100.0) as f32
+        sanitize_pct((self.used_ram_bytes as f64 / self.total_ram_bytes as f64 * 100.0) as f32)
     }
 }
 
@@ -759,7 +777,7 @@ pub enum AppStatusKind {
 impl AppStatusKind {
     pub fn label(&self) -> &'static str {
         match self {
-            AppStatusKind::ProtectedGame => "Protected (Safe)",
+            AppStatusKind::ProtectedGame => "Active",
             AppStatusKind::Enforced => "Enforced",
             AppStatusKind::Throttled => "Throttled",
             AppStatusKind::Idle => "Idle / Not Running",

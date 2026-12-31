@@ -53,11 +53,10 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SET_LIMITED_INFORMATION,
 };
 
-use crate::allocator::is_anti_cheat_protected_process;
 use crate::branding::{APP_NAME, APP_REGISTRY_VALUE, LEGACY_REGISTRY_VALUE};
 use crate::models::{
-    normalize_exe_name, AppBudgetRule, CoreRestrictionMode, CpuCoreInfo, CpuTopology,
-    EnforcementAction, EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
+    sanitize_pct, AppBudgetRule, CoreRestrictionMode, CpuCoreInfo, CpuTopology, EnforcementAction,
+    EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
 };
 use crate::platform::PlatformBackend;
 
@@ -77,7 +76,7 @@ const GUID_MIN_POWER_SAVINGS: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a
 /// Registry Run subkey for Start with Windows (`HKCU\...\Run`).
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-/// Strictly minimal Win32 access mask for managed background apps:
+/// Strictly minimal Win32 access mask for managed apps:
 /// - `PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION`: priority, EcoQoS, affinity
 /// - `PROCESS_SET_QUOTA | PROCESS_TERMINATE`: required by `AssignProcessToJobObject` and
 ///   `SetProcessWorkingSetSizeEx` / `K32EmptyWorkingSet`.
@@ -88,66 +87,30 @@ const BACKGROUND_FULL_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_SET_INFORMATION
     | PROCESS_SET_QUOTA
     | PROCESS_TERMINATE;
 
-/// Minimal access mask for scheduling-only changes (fallback for background apps,
-/// Hard Affinity updates, and unprotected game priority boost).
+/// Minimal access mask for scheduling-only changes (fallback for budgeting,
+/// Hard Affinity updates, and priority boost).
 /// NEVER requests memory read/write or terminate access.
 const SCHEDULING_ONLY_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
 
 /// Strictly minimal access mask for Windows CPU Sets (`SetProcessDefaultCpuSets`).
-/// Safe for low-privilege hints; NEVER requests memory read/write, quota, or terminate rights.
+/// NEVER requests memory read/write, quota, or terminate rights.
 const CPU_SET_MINIMAL_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_SET_LIMITED_INFORMATION;
 
 /// Access mask used during cleanup restoration (affinity, priority, EcoQoS, working-set reset).
 const RESTORE_FULL_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
 
-/// Hard-blocked anti-cheat services & kernel drivers that System Budgeter MUST NEVER open a handle to,
-/// even with `PROCESS_SET_LIMITED_INFORMATION`.
-const HARD_BLOCKED_ANTI_CHEAT_SERVICES: &[&str] = &[
-    // Riot Vanguard & Riot Client services
-    "vgc",
-    "vgtray",
-    "vgk",
-    "riotclientservices",
-    "riotclientux",
-    "riotclientuxrender",
-    // Easy Anti-Cheat (EAC)
-    "easyanticheat",
-    "easyanticheat_eos",
-    "easyanticheat_x64",
-    "easyanticheat_x86",
-    // BattlEye
-    "beservice",
-    "bedaisy",
-    "battleye",
-    // FACEIT / ESEA
-    "faceit",
-    "faceitservice",
-    "faceitclient",
-    "eseaclient",
-    // PunkBuster / GameGuard / kernel anti-cheat services
-    "pnkbstra",
-    "pnkbstrb",
-    "gamemon",
-    "gamemon64",
-    "xhunter1",
-    "mhyprot2",
-    "hoyokprotect",
-];
-
-/// Returns `true` if `name` is a kernel anti-cheat service/daemon that must ALWAYS be hard-blocked.
-fn is_hard_blocked_anti_cheat_service(name: &str) -> bool {
-    let norm = normalize_exe_name(name);
-    if norm.is_empty() {
-        return false;
+/// Returns `Some(reason)` ONLY for system kernel PIDs (`0`, `4`) or System Budgeter's own PID.
+/// NEVER blocks `VALORANT-Win64-Shipping.exe` or any other user process by name.
+pub fn is_forbidden_pid(pid: u32) -> Option<String> {
+    if pid == 0 || pid == 4 {
+        return Some(format!("System kernel PID {} cannot be modified", pid));
     }
-    HARD_BLOCKED_ANTI_CHEAT_SERVICES.iter().any(|&svc| {
-        norm == svc
-            || norm.starts_with("easyanticheat")
-            || norm.starts_with("battleye")
-            || norm.starts_with("faceitservice")
-    })
+    if pid == std::process::id() {
+        return Some(format!("Refused to modify {}'s own process", APP_NAME));
+    }
+    None
 }
 
 /// Encodes a Rust `&str` as a null-terminated UTF-16 wide string for Win32 `*W` APIs.
@@ -238,11 +201,13 @@ struct SavedProcessState {
 /// (`ProcessPowerThrottling`), soft working-set caps + trimming, Power Plan control, and
 /// `HKCU\...\Run` startup registration.
 ///
-/// Designed to be 100% anti-cheat safe:
+/// Uses strictly official non-memory-invasive Windows scheduling APIs:
 /// - NEVER uses `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_ALL_ACCESS`, or code injection.
-/// - Hard-blocks anti-cheat services (`vgc`, `vgtray`, `EasyAntiCheat`, `BEService`, `BEDaisy`, `faceitservice`).
-/// - For game processes (`is_game_process == true`), ONLY permits low-privilege Windows CPU Sets
-///   (`PROCESS_SET_LIMITED_INFORMATION` / `THREAD_SET_LIMITED_INFORMATION`).
+/// - Only skips system kernel PIDs (`0`, `4`) and System Budgeter's own PID — never blocks user
+///   applications or games by process name.
+/// - Supports both `CoreRestrictionMode::CpuSet` (`PROCESS_SET_LIMITED_INFORMATION` /
+///   `THREAD_SET_LIMITED_INFORMATION`) and `CoreRestrictionMode::Affinity`
+///   (`PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION`) on any user process.
 /// - Automatically restores every modified process, CPU Set, affinity, Job Object, and power scheme on `Drop`.
 pub struct Win32Backend {
     sys: System,
@@ -252,7 +217,6 @@ pub struct Win32Backend {
     saved_processes: HashMap<u32, SavedProcessState>,
     saved_power_scheme: Option<GUID>,
     last_pid_ram: HashMap<u32, u64>,
-    last_pid_names: HashMap<u32, String>,
     last_trimmed_at: HashMap<u32, Instant>,
 }
 
@@ -303,7 +267,6 @@ impl Win32Backend {
             saved_processes: HashMap::new(),
             saved_power_scheme: None,
             last_pid_ram: HashMap::new(),
-            last_pid_names: HashMap::new(),
             last_trimmed_at: HashMap::new(),
         }
     }
@@ -826,56 +789,6 @@ impl Win32Backend {
         (min_ws, max_ws)
     }
 
-    /// Returns `Some(reason)` if `pid` must NEVER be opened for background budgeting or boost
-    /// (system kernel PIDs, self, anti-cheat services, or anti-cheat protected games).
-    fn is_forbidden_pid(&self, pid: u32) -> Option<String> {
-        if pid == 0 || pid == 4 {
-            return Some(format!("System kernel PID {} is protected", pid));
-        }
-        if pid == std::process::id() {
-            return Some(format!("Refused to throttle {}'s own process", APP_NAME));
-        }
-        if let Some(name) = self.last_pid_names.get(&pid) {
-            if is_hard_blocked_anti_cheat_service(name) || is_anti_cheat_protected_process(name) {
-                return Some(format!(
-                    "Refused to open anti-cheat protected process '{}' (PID {})",
-                    name, pid,
-                ));
-            }
-        }
-        None
-    }
-
-    /// Defense-in-depth check specifically for `apply_core_mask` / `clear_core_mask`.
-    /// - ALWAYS blocks kernel PIDs (0, 4), self, and anti-cheat services (`vgc`, `vgtray`,
-    ///   `EasyAntiCheat`, `BEService`, `BEDaisy`, `faceitservice`, etc.).
-    /// - For non-game processes (`is_game_process == false`), also blocks anti-cheat protected processes.
-    /// - For game processes (`is_game_process == true`), allows low-privilege `CoreRestrictionMode::CpuSet`
-    ///   on the game executable while still hard-blocking all anti-cheat services.
-    fn is_forbidden_core_mask_pid(&self, pid: u32, is_game_process: bool) -> Option<String> {
-        if pid == 0 || pid == 4 {
-            return Some(format!("System kernel PID {} is protected", pid));
-        }
-        if pid == std::process::id() {
-            return Some(format!("Refused to modify {}'s own process", APP_NAME));
-        }
-        if let Some(name) = self.last_pid_names.get(&pid) {
-            if is_hard_blocked_anti_cheat_service(name) {
-                return Some(format!(
-                    "Hard-blocked anti-cheat service '{}' (PID {})",
-                    name, pid
-                ));
-            }
-            if !is_game_process && is_anti_cheat_protected_process(name) {
-                return Some(format!(
-                    "Refused to apply background core mask to anti-cheat protected process '{}' (PID {})",
-                    name, pid
-                ));
-            }
-        }
-        None
-    }
-
     /// Queries the full path of the currently running System Budgeter executable via `GetModuleFileNameW`.
     fn current_executable_path() -> Result<String, String> {
         let mut buf: Vec<u16> = vec![0u16; 260];
@@ -915,14 +828,7 @@ impl PlatformBackend for Win32Backend {
             .sys
             .cpus()
             .iter()
-            .map(|c| {
-                let u = c.cpu_usage();
-                if u.is_finite() {
-                    u.clamp(0.0, 100.0)
-                } else {
-                    0.0
-                }
-            })
+            .map(|c| sanitize_pct(c.cpu_usage()))
             .collect();
 
         let logical_cores = self.topology.logical_count.max(per_core_usage.len()).max(1);
@@ -931,40 +837,36 @@ impl PlatformBackend for Win32Backend {
             per_core_usage.resize(self.topology.cores.len(), 0.0);
         }
         for (i, core) in self.topology.cores.iter_mut().enumerate() {
-            core.usage_pct = per_core_usage.get(i).copied().unwrap_or(0.0);
+            core.usage_pct = sanitize_pct(per_core_usage.get(i).copied().unwrap_or(0.0));
         }
 
-        let total_cpu_pct = self.sys.global_cpu_usage().clamp(0.0, 100.0);
+        let total_cpu_pct = sanitize_pct(self.sys.global_cpu_usage());
         let core_divisor = logical_cores as f32;
 
         self.last_pid_ram.clear();
-        self.last_pid_names.clear();
 
         let mut processes = Vec::with_capacity(self.sys.processes().len());
         for (pid, proc_info) in self.sys.processes() {
             let pid_u32 = pid.as_u32();
             let name = proc_info.name().to_string_lossy().into_owned();
             let ram_bytes = proc_info.memory();
-            let cpu_pct = (proc_info.cpu_usage() / core_divisor).clamp(0.0, 100.0);
-            let protected =
-                is_hard_blocked_anti_cheat_service(&name) || is_anti_cheat_protected_process(&name);
+            let cpu_pct = sanitize_pct(proc_info.cpu_usage() / core_divisor);
 
             self.last_pid_ram.insert(pid_u32, ram_bytes);
-            self.last_pid_names.insert(pid_u32, name.clone());
 
             processes.push(ProcessInfo {
                 pid: pid_u32,
                 name,
                 ram_bytes,
                 cpu_pct,
-                is_anti_cheat_protected: protected,
+                is_anti_cheat_protected: false,
                 access_denied: false,
             });
         }
 
         // Prune stale trim timestamps for exited PIDs.
         self.last_trimmed_at
-            .retain(|pid, _| self.last_pid_names.contains_key(pid));
+            .retain(|pid, _| self.last_pid_ram.contains_key(pid));
 
         let os_name = System::long_os_version().unwrap_or_else(|| "Windows".to_string());
 
@@ -1031,11 +933,11 @@ impl PlatformBackend for Win32Backend {
         let mut any_ws_trimmed = false;
 
         for &pid in pids {
-            // Defense-in-depth: never touch system PIDs, self, or anti-cheat protected processes.
-            if let Some(reason) = self.is_forbidden_pid(pid) {
+            // Only skip kernel PIDs (0, 4) and self — never refuse a process by name.
+            if let Some(reason) = is_forbidden_pid(pid) {
                 report
                     .actions
-                    .push(EnforcementAction::SkippedAntiCheatProtected { reason });
+                    .push(EnforcementAction::AccessDenied { pid, reason });
                 continue;
             }
 
@@ -1048,7 +950,7 @@ impl PlatformBackend for Win32Backend {
                 Err(err) => {
                     report.pids_access_denied.push(pid);
                     let reason = if err == ERROR_ACCESS_DENIED {
-                        "ERROR_ACCESS_DENIED (process may be elevated or protected)".to_string()
+                        "Windows denied access (try running as Administrator)".to_string()
                     } else {
                         format!("OpenProcess failed (Win32 error {})", err)
                     };
@@ -1203,7 +1105,7 @@ impl PlatformBackend for Win32Backend {
         app_name: &str,
         core_indices: &[usize],
         mode: CoreRestrictionMode,
-        is_game_process: bool,
+        _is_game_process: bool,
     ) -> Result<String, String> {
         if pids.is_empty() {
             return Ok(format!("No running PIDs for '{}'", app_name));
@@ -1216,14 +1118,6 @@ impl PlatformBackend for Win32Backend {
         if core_indices.is_empty() {
             return Err(format!(
                 "Core mask for '{}' has no logical cores selected",
-                app_name
-            ));
-        }
-
-        // Anti-cheat safety invariant: game processes may ONLY use low-privilege Windows CPU Sets.
-        if is_game_process && mode != CoreRestrictionMode::CpuSet {
-            return Err(format!(
-                "Anti-cheat safety: '{}' only permits low-privilege CPU Set mode (Hard Affinity blocked on game processes)",
                 app_name
             ));
         }
@@ -1248,13 +1142,14 @@ impl PlatformBackend for Win32Backend {
                 let mut skipped_reasons = Vec::new();
 
                 for &pid in pids {
-                    if let Some(reason) = self.is_forbidden_core_mask_pid(pid, is_game_process) {
+                    if let Some(reason) = is_forbidden_pid(pid) {
                         skipped_reasons.push(reason);
                         continue;
                     }
 
-                    // Step 1 (conflict-free mode switch): if we previously set Hard Affinity on
-                    // this PID, restore its affinity mask first so Affinity and CPU Sets never fight.
+                    // Step 1 (conflict-free mode switch): ONLY try clearing prior Hard Affinity
+                    // if we previously set it on this PID (best-effort, ignore failure so CPU Sets
+                    // never fail if `PROCESS_SET_INFORMATION` is denied).
                     let had_affinity = self
                         .saved_processes
                         .get(&pid)
@@ -1272,32 +1167,30 @@ impl PlatformBackend for Win32Backend {
                         }
                     }
 
-                    // Step 2: Open with strictly minimal `PROCESS_SET_LIMITED_INFORMATION`.
+                    // Step 2: Open with strictly minimal `PROCESS_SET_LIMITED_INFORMATION` and
+                    // call `SetProcessDefaultCpuSets` for future threads.
                     // NEVER `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, or `PROCESS_ALL_ACCESS`.
                     let raw_proc = unsafe { OpenProcess(CPU_SET_MINIMAL_ACCESS, FALSE, pid) };
-                    let Some(proc_handle) = OwnedHandle::from_raw(raw_proc) else {
+                    let proc_ok = if let Some(proc_handle) = OwnedHandle::from_raw(raw_proc) {
+                        // SAFETY: `proc_handle.raw()` has `PROCESS_SET_LIMITED_INFORMATION` and
+                        // `cpu_set_ids` is a non-empty slice of valid OS CPU Set IDs.
+                        unsafe {
+                            SetProcessDefaultCpuSets(
+                                proc_handle.raw(),
+                                cpu_set_ids.as_ptr(),
+                                cpu_set_ids.len() as u32,
+                            ) != 0
+                        }
+                    } else {
                         let err = unsafe { GetLastError() };
                         if err == ERROR_INVALID_PARAMETER {
                             continue; // Process exited between snapshot and enforcement.
                         }
-                        if err == ERROR_ACCESS_DENIED {
-                            access_denied_pids.push(pid);
-                        }
-                        continue;
+                        false
                     };
 
-                    // Step 3: Set process default CPU Sets for future threads.
-                    // SAFETY: `proc_handle.raw()` has `PROCESS_SET_LIMITED_INFORMATION` and
-                    // `cpu_set_ids` is a non-empty slice of valid OS CPU Set IDs.
-                    let proc_ok = unsafe {
-                        SetProcessDefaultCpuSets(
-                            proc_handle.raw(),
-                            cpu_set_ids.as_ptr(),
-                            cpu_set_ids.len() as u32,
-                        ) != 0
-                    };
-
-                    // Step 4: Move all existing threads onto the selected CPU Sets immediately.
+                    // Step 3: Move all existing threads onto the selected CPU Sets using
+                    // `THREAD_SET_LIMITED_INFORMATION` + `SetThreadSelectedCpuSets`.
                     let tids = threads_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
                     let threads_updated = Self::apply_thread_cpu_sets(tids, &cpu_set_ids);
                     total_threads_updated += threads_updated;
@@ -1307,10 +1200,7 @@ impl PlatformBackend for Win32Backend {
                         saved.cpu_set_applied = true;
                         succeeded_pids += 1;
                     } else {
-                        let err = unsafe { GetLastError() };
-                        if err == ERROR_ACCESS_DENIED || is_game_process {
-                            access_denied_pids.push(pid);
-                        }
+                        access_denied_pids.push(pid);
                     }
                 }
 
@@ -1322,16 +1212,11 @@ impl PlatformBackend for Win32Backend {
                         succeeded_pids,
                         total_threads_updated
                     ))
-                } else if is_game_process && !access_denied_pids.is_empty() {
-                    Ok(format!(
-                        "Vanguard/OS protected '{}' (background isolation active)",
-                        app_name
-                    ))
                 } else if !skipped_reasons.is_empty() {
                     Err(skipped_reasons.join("; "))
                 } else if !access_denied_pids.is_empty() {
                     Err(format!(
-                        "Access denied applying CPU Set to '{}' (PIDs {:?})",
+                        "Windows denied access applying CPU Set to '{}' (PIDs {:?}) — try running as Administrator",
                         app_name, access_denied_pids
                     ))
                 } else {
@@ -1353,29 +1238,28 @@ impl PlatformBackend for Win32Backend {
                 let mut skipped_reasons = Vec::new();
 
                 for &pid in pids {
-                    if let Some(reason) = self.is_forbidden_core_mask_pid(pid, false) {
+                    if let Some(reason) = is_forbidden_pid(pid) {
                         skipped_reasons.push(reason);
                         continue;
                     }
 
-                    // Step 1 (conflict-free mode switch): clear any prior process/thread CPU Sets
-                    // before applying Hard Affinity.
+                    // Step 1 (conflict-free mode switch): best-effort clear any prior process/thread
+                    // CPU Sets (`PROCESS_SET_LIMITED_INFORMATION`, ignore errors).
                     let tids = threads_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
                     Self::clear_pid_cpu_sets(pid, tids);
                     if let Some(saved) = self.saved_processes.get_mut(&pid) {
                         saved.cpu_set_applied = false;
                     }
 
-                    // Step 2: Open with non-memory-invasive scheduling rights.
+                    // Step 2: Open with non-memory-invasive scheduling rights
+                    // (`PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION`).
                     let raw_proc = unsafe { OpenProcess(SCHEDULING_ONLY_ACCESS, FALSE, pid) };
                     let Some(proc_handle) = OwnedHandle::from_raw(raw_proc) else {
                         let err = unsafe { GetLastError() };
                         if err == ERROR_INVALID_PARAMETER {
                             continue;
                         }
-                        if err == ERROR_ACCESS_DENIED {
-                            access_denied_pids.push(pid);
-                        }
+                        access_denied_pids.push(pid);
                         continue;
                     };
 
@@ -1404,6 +1288,8 @@ impl PlatformBackend for Win32Backend {
                         saved.affinity_modified = true;
                         last_effective_mask = effective_mask;
                         succeeded_pids += 1;
+                    } else {
+                        access_denied_pids.push(pid);
                     }
                 }
 
@@ -1416,7 +1302,7 @@ impl PlatformBackend for Win32Backend {
                     Err(skipped_reasons.join("; "))
                 } else if !access_denied_pids.is_empty() {
                     Err(format!(
-                        "Access denied applying Hard Affinity to '{}' (PIDs {:?})",
+                        "Windows denied access applying Hard Affinity to '{}' (PIDs {:?}) — try running as Administrator",
                         app_name, access_denied_pids
                     ))
                 } else {
@@ -1438,13 +1324,8 @@ impl PlatformBackend for Win32Backend {
         let mut cleared_pids = 0usize;
 
         for &pid in pids {
-            if pid == 0 || pid == 4 || pid == std::process::id() {
+            if is_forbidden_pid(pid).is_some() {
                 continue;
-            }
-            if let Some(name) = self.last_pid_names.get(&pid) {
-                if is_hard_blocked_anti_cheat_service(name) {
-                    continue;
-                }
             }
 
             let tids = threads_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
@@ -1486,7 +1367,7 @@ impl PlatformBackend for Win32Backend {
         pid: u32,
         game_core_mask: usize,
     ) -> Result<String, String> {
-        if let Some(reason) = self.is_forbidden_pid(pid) {
+        if let Some(reason) = is_forbidden_pid(pid) {
             return Err(reason);
         }
 
@@ -1496,12 +1377,12 @@ impl PlatformBackend for Win32Backend {
             let err = unsafe { GetLastError() };
             if err == ERROR_ACCESS_DENIED {
                 return Err(format!(
-                    "Access denied (ERROR_ACCESS_DENIED) for game PID {} — likely protected by kernel anti-cheat (e.g. Riot Vanguard/EAC) or elevated",
+                    "Windows denied access for PID {} — try running as Administrator",
                     pid
                 ));
             }
             return Err(format!(
-                "Could not open game PID {} for scheduling boost (Win32 error {})",
+                "Could not open PID {} for scheduling boost (Win32 error {})",
                 pid, err
             ));
         };
@@ -2046,16 +1927,20 @@ mod tests {
     }
 
     #[test]
-    fn hard_blocks_anti_cheat_services_but_allows_game_name_check() {
-        assert!(is_hard_blocked_anti_cheat_service("vgc.exe"));
-        assert!(is_hard_blocked_anti_cheat_service("vgtray.exe"));
-        assert!(is_hard_blocked_anti_cheat_service("EasyAntiCheat_EOS.exe"));
-        assert!(is_hard_blocked_anti_cheat_service("BEService.exe"));
-        assert!(is_hard_blocked_anti_cheat_service("BEDaisy.sys"));
-        assert!(is_hard_blocked_anti_cheat_service("faceitservice.exe"));
-        assert!(!is_hard_blocked_anti_cheat_service(
-            "VALORANT-Win64-Shipping.exe"
-        ));
-        assert!(!is_hard_blocked_anti_cheat_service("Spotify.exe"));
+    fn is_forbidden_pid_only_blocks_kernel_and_self_pids() {
+        assert!(is_forbidden_pid(0).is_some());
+        assert!(is_forbidden_pid(4).is_some());
+        assert!(is_forbidden_pid(std::process::id()).is_some());
+
+        // Arbitrary user/game/service PIDs (e.g. Valorant, vgc, Spotify) are NEVER blocked.
+        for pid in [100u32, 1120, 4100, 5201, 9999] {
+            if pid != std::process::id() {
+                assert!(
+                    is_forbidden_pid(pid).is_none(),
+                    "PID {} should not be forbidden",
+                    pid
+                );
+            }
+        }
     }
 }

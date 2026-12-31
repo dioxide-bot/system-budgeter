@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{self, RichText, Rounding, Stroke, Vec2};
 
-use crate::allocator::{is_anti_cheat_protected_process, is_anti_cheat_service, AllocatorEngine};
+use crate::allocator::AllocatorEngine;
 use crate::models::{
     normalize_exe_name, CoreMask, CoreRestrictionMode, CpuTopology, ProcessCoreRule,
 };
@@ -30,20 +30,15 @@ impl CoresState {
         display_name: String,
         cores: Vec<usize>,
         mode: CoreRestrictionMode,
-        is_game: bool,
     ) {
         self.selected_exe = Some(exe_name);
         self.selected_display_name = display_name;
         self.picker_cores = cores;
         self.picker_cores.sort_unstable();
         self.picker_cores.dedup();
-        self.picker_mode = if is_game {
-            CoreRestrictionMode::CpuSet
-        } else {
-            match mode {
-                CoreRestrictionMode::None => CoreRestrictionMode::CpuSet,
-                other => other,
-            }
+        self.picker_mode = match mode {
+            CoreRestrictionMode::None => CoreRestrictionMode::CpuSet,
+            other => other,
         };
     }
 }
@@ -56,9 +51,7 @@ struct ProcessEntry {
     ram_mb: f64,
     cpu_pct: f32,
     pid_count: usize,
-    is_target_game: bool,
-    is_managed_bg: bool,
-    is_hard_blocked_ac: bool,
+    is_managed_app: bool,
     has_rule: bool,
     rule_enabled: bool,
     effective_cores: Option<Vec<usize>>,
@@ -73,11 +66,11 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut CoresSt
     let masks: Vec<CoreMask> = engine.core_masks().to_vec();
     let process_entries = build_process_entries(engine, &snapshot);
 
-    // Auto-select the top non-blocked process on first visit so the core picker is immediately visible
+    // Auto-select the top running process on first visit so the core picker is immediately visible
     if state.selected_exe.is_none() {
         if let Some(first) = process_entries
             .iter()
-            .find(|p| !p.is_hard_blocked_ac)
+            .find(|p| p.pid_count > 0)
             .or_else(|| process_entries.first())
         {
             load_entry_into_state(engine, &topology, first, state);
@@ -183,45 +176,13 @@ fn build_process_entries(
             .entry(norm)
             .or_insert_with(|| (p.name.clone(), 0, 0.0, 0));
         entry.1 = entry.1.saturating_add(p.ram_bytes);
-        entry.2 += p.cpu_pct;
+        entry.2 += widgets::sanitize_non_negative_f32(p.cpu_pct);
         entry.3 += 1;
     }
 
     let mut rows: Vec<ProcessEntry> = Vec::new();
 
-    // 1. Target Game pinned at the top
-    let game_agg = agg_map.remove(&target_game_norm);
-    let game_display = if profile.target_game_display_name.trim().is_empty() {
-        profile.target_game_exe.clone()
-    } else {
-        profile.target_game_display_name.clone()
-    };
-    let game_rule = find_rule(&profile.target_game_exe);
-    let game_effective = engine.effective_core_indices_for(&profile.target_game_exe);
-    let game_mode = game_rule
-        .filter(|r| r.enabled)
-        .map(|r| r.mode)
-        .unwrap_or(profile.game_core_mode);
-    rows.push(ProcessEntry {
-        norm_key: target_game_norm,
-        display_name: game_display,
-        exe_name: profile.target_game_exe.clone(),
-        ram_mb: game_agg
-            .as_ref()
-            .map(|a| a.1 as f64 / (1024.0 * 1024.0))
-            .unwrap_or(0.0),
-        cpu_pct: game_agg.as_ref().map(|a| a.2).unwrap_or(0.0),
-        pid_count: game_agg.as_ref().map(|a| a.3).unwrap_or(0),
-        is_target_game: true,
-        is_managed_bg: false,
-        is_hard_blocked_ac: is_anti_cheat_service(&profile.target_game_exe),
-        has_rule: game_rule.is_some(),
-        rule_enabled: game_rule.map(|r| r.enabled).unwrap_or(false),
-        effective_cores: game_effective,
-        effective_mode: game_mode,
-    });
-
-    // 2. Managed Background Apps from active profile
+    // 1. Managed apps from active profile
     for app in &profile.background_apps {
         let mut sum_ram = 0u64;
         let mut sum_cpu = 0.0f32;
@@ -253,11 +214,9 @@ fn build_process_entries(
             display_name: app.app_name.clone(),
             exe_name: primary_exe.clone(),
             ram_mb: sum_ram as f64 / (1024.0 * 1024.0),
-            cpu_pct: sum_cpu,
+            cpu_pct: widgets::sanitize_non_negative_f32(sum_cpu),
             pid_count: sum_pids,
-            is_target_game: false,
-            is_managed_bg: true,
-            is_hard_blocked_ac: is_anti_cheat_service(&primary_exe),
+            is_managed_app: true,
             has_rule: app_rule.is_some(),
             rule_enabled: app_rule.map(|r| r.enabled).unwrap_or(false),
             effective_cores: eff_cores,
@@ -265,31 +224,37 @@ fn build_process_entries(
         });
     }
 
-    // 3. All remaining running processes sorted by RAM descending
-    let mut others: Vec<ProcessEntry> = agg_map
+    // 2. All remaining running processes (every process is selectable and customizable)
+    let others: Vec<ProcessEntry> = agg_map
         .into_iter()
         .map(|(norm, (exe, ram, cpu, cnt))| {
             let rule = find_rule(&exe);
-            let blocked = is_anti_cheat_service(&exe);
-            let eff_cores = if blocked {
-                None
-            } else {
-                engine.effective_core_indices_for(&exe)
-            };
+            let eff_cores = engine.effective_core_indices_for(&exe);
             let eff_mode = rule
                 .filter(|r| r.enabled)
                 .map(|r| r.mode)
-                .unwrap_or(CoreRestrictionMode::None);
+                .unwrap_or_else(|| {
+                    if norm == target_game_norm && eff_cores.is_some() {
+                        profile.game_core_mode
+                    } else {
+                        CoreRestrictionMode::None
+                    }
+                });
+            let display_name = if norm == target_game_norm
+                && !profile.target_game_display_name.trim().is_empty()
+            {
+                profile.target_game_display_name.clone()
+            } else {
+                exe.clone()
+            };
             ProcessEntry {
                 norm_key: norm,
-                display_name: exe.clone(),
+                display_name,
                 exe_name: exe,
                 ram_mb: ram as f64 / (1024.0 * 1024.0),
-                cpu_pct: cpu,
+                cpu_pct: widgets::sanitize_non_negative_f32(cpu),
                 pid_count: cnt,
-                is_target_game: false,
-                is_managed_bg: false,
-                is_hard_blocked_ac: blocked,
+                is_managed_app: false,
                 has_rule: rule.is_some(),
                 rule_enabled: rule.map(|r| r.enabled).unwrap_or(false),
                 effective_cores: eff_cores,
@@ -298,13 +263,20 @@ fn build_process_entries(
         })
         .collect();
 
-    others.sort_by(|a, b| {
-        b.ram_mb
-            .partial_cmp(&a.ram_mb)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    rows.extend(others);
+
+    // Sort running processes first by RAM descending (puts heavy apps like Valorant right at the top),
+    // followed by idle configured profile apps.
+    rows.sort_by(|a, b| {
+        (b.pid_count > 0)
+            .cmp(&(a.pid_count > 0))
+            .then_with(|| {
+                b.ram_mb
+                    .partial_cmp(&a.ram_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| a.exe_name.cmp(&b.exe_name))
     });
-    rows.extend(others);
     rows
 }
 
@@ -318,8 +290,6 @@ fn load_entry_into_state(
     let existing_rule = engine.process_core_rules().iter().find(|r| {
         normalize_exe_name(&r.exe_name) == norm || r.matches_process_name(&entry.exe_name)
     });
-
-    let is_game = is_game_process(engine, &entry.exe_name);
 
     let (cores, mode) = if let Some(rule) = existing_rule {
         let c = if rule.core_indices.is_empty() {
@@ -344,17 +314,10 @@ fn load_entry_into_state(
         entry.display_name.clone(),
         cores,
         mode,
-        is_game,
     );
 }
 
-fn is_game_process(engine: &AllocatorEngine, exe_name: &str) -> bool {
-    !is_anti_cheat_service(exe_name)
-        && (engine.active_profile().matches_game_name(exe_name)
-            || is_anti_cheat_protected_process(exe_name))
-}
-
-fn is_managed_background_app(engine: &AllocatorEngine, exe_name: &str) -> bool {
+fn is_managed_app(engine: &AllocatorEngine, exe_name: &str) -> bool {
     let target_norm = normalize_exe_name(exe_name);
     engine
         .active_profile()
@@ -404,7 +367,7 @@ fn render_topology_and_heatmap_card(
                     ui,
                     &format!("Hybrid ({}P / {}E)", p_cnt, e_cnt),
                     theme::ACCENT_GAME,
-                    Some("Hybrid P-Core / E-Core efficiency classes detected. Pin games to P-Cores and background apps to E-Cores."),
+                    Some("Hybrid P-Core / E-Core efficiency classes detected. Assign games to P-Cores and background apps to E-Cores."),
                 );
             }
 
@@ -413,7 +376,7 @@ fn render_topology_and_heatmap_card(
                     ui,
                     &format!("{} CCDs", topology.ccd_count),
                     theme::ACCENT_VIOLET,
-                    Some("Multiple Last-Level Cache groups (CCD0/CCD1) detected. Keeping games on a single CCD avoids cross-CCD L3 cache latency."),
+                    Some("Multiple Last-Level Cache groups (CCD0/CCD1) detected. Keeping workloads on a single CCD avoids cross-CCD L3 cache latency."),
                 );
             }
 
@@ -459,7 +422,7 @@ fn render_processes_panel(
                 ui,
                 &format!("{} active", running_count),
                 theme::ACCENT_CYAN,
-                Some("Select any process to assign exact logical cores on the right."),
+                Some("Select any process to assign exact logical cores with CPU Set or Hard Affinity on the right."),
             );
         });
 
@@ -503,29 +466,13 @@ fn render_processes_panel(
 
                     let is_selected = !selected_norm.is_empty() && row.norm_key == selected_norm;
                     let fill = if is_selected {
-                        if row.is_hard_blocked_ac {
-                            theme::with_alpha(theme::STATUS_DANGER, 28)
-                        } else {
-                            theme::with_alpha(theme::ACCENT_CYAN, 26)
-                        }
-                    } else if row.is_hard_blocked_ac {
-                        theme::with_alpha(theme::STATUS_DANGER, 10)
-                    } else if row.is_target_game {
-                        theme::with_alpha(theme::ACCENT_GAME, 14)
+                        theme::with_alpha(theme::ACCENT_CYAN, 26)
                     } else {
                         theme::BG_ELEVATED
                     };
 
                     let border = if is_selected {
-                        if row.is_hard_blocked_ac {
-                            Stroke::new(1.5_f32, theme::STATUS_DANGER)
-                        } else {
-                            Stroke::new(1.5_f32, theme::ACCENT_CYAN)
-                        }
-                    } else if row.is_hard_blocked_ac {
-                        Stroke::new(1.0_f32, theme::with_alpha(theme::STATUS_DANGER, 95))
-                    } else if row.is_target_game {
-                        Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT_GAME, 85))
+                        Stroke::new(1.5_f32, theme::ACCENT_CYAN)
                     } else {
                         Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
                     };
@@ -540,18 +487,14 @@ fn render_processes_panel(
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
 
-                                // Top line: process name + role badge + right-aligned core summary
+                                // Top line: process name + role badge
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
                                     ui.label(
                                         RichText::new(&row.display_name)
                                             .size(12.5)
                                             .strong()
-                                            .color(if row.is_hard_blocked_ac {
-                                                theme::STATUS_DANGER
-                                            } else {
-                                                theme::TEXT_PRIMARY
-                                            }),
+                                            .color(theme::TEXT_PRIMARY),
                                     );
 
                                     if !row.display_name.eq_ignore_ascii_case(&row.exe_name) {
@@ -563,21 +506,7 @@ fn render_processes_panel(
                                         );
                                     }
 
-                                    if row.is_hard_blocked_ac {
-                                        widgets::status_pill(
-                                            ui,
-                                            "BLOCKED (Anti-Cheat)",
-                                            theme::STATUS_DANGER,
-                                            Some("Kernel anti-cheat services are strictly never touched."),
-                                        );
-                                    } else if row.is_target_game {
-                                        widgets::status_pill(
-                                            ui,
-                                            "GAME",
-                                            theme::ACCENT_GAME,
-                                            Some("Target game — CPU Set (soft hint) only."),
-                                        );
-                                    } else if row.is_managed_bg {
+                                    if row.is_managed_app {
                                         widgets::status_pill(
                                             ui,
                                             "Managed",
@@ -610,7 +539,9 @@ fn render_processes_panel(
                                         ui.label(
                                             RichText::new(format!(
                                                 "{}x  |  {:.0} MB  |  {:.1}% CPU",
-                                                row.pid_count, row.ram_mb, row.cpu_pct
+                                                row.pid_count,
+                                                row.ram_mb.max(0.0),
+                                                widgets::sanitize_non_negative_f32(row.cpu_pct)
                                             ))
                                             .monospace()
                                             .size(10.5)
@@ -627,13 +558,7 @@ fn render_processes_panel(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if row.is_hard_blocked_ac {
-                                                ui.label(
-                                                    RichText::new("Protected")
-                                                        .size(10.5)
-                                                        .color(theme::STATUS_DANGER),
-                                                );
-                                            } else if let Some(ref cores) = row.effective_cores {
+                                            if let Some(ref cores) = row.effective_cores {
                                                 let summary = widgets::format_core_summary(cores);
                                                 let mode_color =
                                                     theme::mode_accent_color(row.effective_mode);
@@ -729,9 +654,7 @@ fn render_process_inspector_panel(
             state.selected_display_name.clone()
         };
 
-        let is_blocked_ac = is_anti_cheat_service(&selected_exe);
-        let is_game = is_game_process(engine, &selected_exe);
-        let is_managed_bg = is_managed_background_app(engine, &selected_exe);
+        let managed_app = is_managed_app(engine, &selected_exe);
         let running_pids = matching_entry.map(|e| e.pid_count).unwrap_or(0);
         let has_saved_rule = engine.process_core_rules().iter().any(|r| {
             normalize_exe_name(&r.exe_name) == selected_norm || r.matches_process_name(&selected_exe)
@@ -754,21 +677,7 @@ fn render_process_inspector_panel(
                         .color(theme::TEXT_MUTED),
                 );
             }
-            if is_blocked_ac {
-                widgets::status_pill(
-                    ui,
-                    "ANTI-CHEAT BLOCKED",
-                    theme::STATUS_DANGER,
-                    Some("Kernel anti-cheat services are strictly protected and cannot be modified."),
-                );
-            } else if is_game {
-                widgets::status_pill(
-                    ui,
-                    "TARGET GAME · CPU Set Only",
-                    theme::ACCENT_GAME,
-                    Some("Games only allow low-privilege Windows CPU Sets (anti-cheat friendly soft hints)."),
-                );
-            } else if is_managed_bg {
+            if managed_app {
                 widgets::status_pill(ui, "Managed App", theme::ACCENT_DISCORD, None);
             }
 
@@ -792,34 +701,6 @@ fn render_process_inspector_panel(
                 );
             }
         });
-
-        // Hard-blocked anti-cheat service view
-        if is_blocked_ac {
-            theme::callout_frame(theme::STATUS_DANGER).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(
-                        RichText::new("Kernel Anti-Cheat Service — Core Assignment Blocked")
-                            .size(13.0)
-                            .strong()
-                            .color(theme::STATUS_DANGER),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "System Budgeter strictly refuses to open handles, change CPU Sets, or modify Hard Affinity on kernel anti-cheat services (Riot Vanguard, Easy Anti-Cheat, BattlEye, FACEIT). Select a game or background app instead.",
-                        )
-                        .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
-                    );
-                });
-            });
-            return;
-        }
-
-        // Enforce CpuSet mode for games
-        if is_game && state.picker_mode != CoreRestrictionMode::CpuSet {
-            state.picker_mode = CoreRestrictionMode::CpuSet;
-        }
 
         // Effective live assignment strip + Load Named Mask Preset dropdown
         ui.horizontal_wrapped(|ui| {
@@ -856,7 +737,7 @@ fn render_process_inspector_panel(
                     state.picker_cores = preset.core_indices.clone();
                     state.picker_cores.sort_unstable();
                     state.picker_cores.dedup();
-                    if !is_game && preset.mode != CoreRestrictionMode::None {
+                    if preset.mode != CoreRestrictionMode::None {
                         state.picker_mode = preset.mode;
                     }
                     state.feedback_banner = Some((
@@ -880,7 +761,7 @@ fn render_process_inspector_panel(
             &mut state.picker_cores,
         );
 
-        // Mask type toggle row directly below the core checkbox list (matches CPU Set Setter layout)
+        // Mask type toggle row directly below the core checkbox list — BOTH modes enabled for EVERY process
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
             ui.label(
@@ -912,21 +793,19 @@ fn render_process_inspector_panel(
             if ui
                 .add(cpuset_btn)
                 .on_hover_text(
-                    "Windows CPU Set (SetProcessDefaultCpuSets): soft scheduler hint, zero memory injection, anti-cheat safe.",
+                    "Windows CPU Set (SetProcessDefaultCpuSets): soft scheduler hint steering threads toward the checked cores.",
                 )
                 .clicked()
             {
                 state.picker_mode = CoreRestrictionMode::CpuSet;
             }
 
-            let affinity_selected = !is_game && state.picker_mode == CoreRestrictionMode::Affinity;
+            let affinity_selected = state.picker_mode == CoreRestrictionMode::Affinity;
             let affinity_btn = egui::Button::new(
                 RichText::new("Hard Affinity (Strict)")
                     .size(12.0)
                     .strong()
-                    .color(if is_game {
-                        theme::TEXT_MUTED
-                    } else if affinity_selected {
+                    .color(if affinity_selected {
                         theme::BG_BASE
                     } else {
                         theme::ACCENT_AMBER
@@ -934,55 +813,34 @@ fn render_process_inspector_panel(
             )
             .fill(if affinity_selected {
                 theme::ACCENT_AMBER
-            } else if is_game {
-                theme::BG_INPUT
             } else {
                 theme::with_alpha(theme::ACCENT_AMBER, 20)
             })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if is_game {
-                    theme::BORDER_SUBTLE
-                } else {
-                    theme::ACCENT_AMBER
-                },
-            ))
+            .stroke(Stroke::new(1.0_f32, theme::ACCENT_AMBER))
             .rounding(Rounding::same(5.0));
 
-            let affinity_tip = if is_game {
-                "Disabled for games: only Windows CPU Set (soft hint) is allowed on games for anti-cheat safety."
-            } else {
-                "Windows Hard Affinity (SetProcessAffinityMask): strictly pins threads to the ticked cores."
-            };
             if ui
-                .add_enabled(!is_game, affinity_btn)
-                .on_hover_text(affinity_tip)
+                .add(affinity_btn)
+                .on_hover_text(
+                    "Windows Hard Affinity (SetProcessAffinityMask): strictly pins threads to the ticked logical cores.",
+                )
                 .clicked()
             {
                 state.picker_mode = CoreRestrictionMode::Affinity;
-            }
-
-            if is_game && !engine.settings().allow_cpu_set_on_games {
-                ui.label(
-                    RichText::new("Enable 'Game CPU Sets' in Settings for auto-apply")
-                        .size(11.0)
-                        .color(theme::ACCENT_AMBER),
-                );
             }
         });
 
         // Action Buttons Row: Apply Now | Save as Rule | Clear
         let has_cores = !state.picker_cores.is_empty();
-        let effective_mode = if is_game {
-            CoreRestrictionMode::CpuSet
-        } else {
-            state.picker_mode
+        let effective_mode = match state.picker_mode {
+            CoreRestrictionMode::None => CoreRestrictionMode::CpuSet,
+            other => other,
         };
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
-            // Apply Now (one-shot apply to running PIDs + sync active profile if game/managed app)
+            // Apply Now (one-shot apply to running PIDs + sync active profile if managed app)
             let apply_btn = egui::Button::new(
                 RichText::new("Apply Now")
                     .size(12.5)
@@ -1016,11 +874,11 @@ fn render_process_inspector_panel(
                 .clicked()
             {
                 let cores = state.picker_cores.clone();
-                if is_game {
-                    engine.set_game_custom_cores(cores.clone(), CoreRestrictionMode::CpuSet);
-                    let _ = engine.save_all();
-                } else if is_managed_bg {
+                if managed_app {
                     engine.set_app_custom_cores(&selected_exe, cores.clone(), effective_mode);
+                    let _ = engine.save_all();
+                } else if engine.active_profile().matches_game_name(&selected_exe) {
+                    engine.set_game_custom_cores(cores.clone(), effective_mode);
                     let _ = engine.save_all();
                 }
                 match engine.apply_process_cores_now(&selected_exe, cores.clone(), effective_mode) {
@@ -1028,7 +886,7 @@ fn render_process_inspector_panel(
                         state.feedback_banner = Some((msg, true));
                     }
                     Err(err) => {
-                        if is_game || is_managed_bg {
+                        if managed_app {
                             state.feedback_banner = Some((
                                 format!(
                                     "Updated profile custom cores for '{}' ({}) — {}",
@@ -1086,10 +944,10 @@ fn render_process_inspector_panel(
                     mode: effective_mode,
                     enabled: true,
                 });
-                if is_game {
-                    engine.set_game_custom_cores(cores, CoreRestrictionMode::CpuSet);
-                } else if is_managed_bg {
+                if managed_app {
                     engine.set_app_custom_cores(&selected_exe, cores, effective_mode);
+                } else if engine.active_profile().matches_game_name(&selected_exe) {
+                    engine.set_game_custom_cores(cores, effective_mode);
                 }
                 let _ = engine.save_all();
                 state.feedback_banner = Some((
@@ -1121,14 +979,14 @@ fn render_process_inspector_panel(
                 .clicked()
             {
                 engine.remove_process_core_rule(&selected_exe);
-                if is_game {
-                    engine.set_game_custom_cores(Vec::new(), CoreRestrictionMode::None);
-                } else if is_managed_bg {
+                if managed_app {
                     engine.set_app_custom_cores(
                         &selected_exe,
                         Vec::new(),
                         CoreRestrictionMode::None,
                     );
+                } else if engine.active_profile().matches_game_name(&selected_exe) {
+                    engine.set_game_custom_cores(Vec::new(), CoreRestrictionMode::None);
                 }
                 let _ = engine.clear_process_cores_now(&selected_exe);
                 let _ = engine.save_all();
@@ -1188,49 +1046,34 @@ fn render_rules_panel(
                 let can_add = !state.new_rule_exe.trim().is_empty();
                 if ui.add_enabled(can_add, add_btn).clicked() {
                     let exe = state.new_rule_exe.trim().to_string();
-                    if is_anti_cheat_service(&exe) {
-                        state.feedback_banner = Some((
-                            format!(
-                                "Blocked: '{}' is a protected kernel anti-cheat service.",
-                                exe
-                            ),
-                            false,
-                        ));
+                    let initial_cores = if state.picker_cores.is_empty() {
+                        topology.all_core_indices()
                     } else {
-                        let is_game = is_game_process(engine, &exe);
-                        let initial_cores = if state.picker_cores.is_empty() {
-                            topology.all_core_indices()
-                        } else {
-                            state.picker_cores.clone()
-                        };
-                        let mode = if is_game {
-                            CoreRestrictionMode::CpuSet
-                        } else {
-                            match state.picker_mode {
-                                CoreRestrictionMode::None => CoreRestrictionMode::CpuSet,
-                                other => other,
-                            }
-                        };
-                        engine.upsert_process_core_rule(ProcessCoreRule {
-                            exe_name: exe.clone(),
-                            core_indices: initial_cores.clone(),
-                            mode,
-                            enabled: true,
-                        });
-                        let _ = engine.save_all();
-                        state.select_process(exe.clone(), exe.clone(), initial_cores, mode, is_game);
-                        state.new_rule_exe.clear();
-                        state.feedback_banner = Some((
-                            format!("Added persistent core rule for '{}'.", exe),
-                            true,
-                        ));
-                    }
+                        state.picker_cores.clone()
+                    };
+                    let mode = match state.picker_mode {
+                        CoreRestrictionMode::None => CoreRestrictionMode::CpuSet,
+                        other => other,
+                    };
+                    engine.upsert_process_core_rule(ProcessCoreRule {
+                        exe_name: exe.clone(),
+                        core_indices: initial_cores.clone(),
+                        mode,
+                        enabled: true,
+                    });
+                    let _ = engine.save_all();
+                    state.select_process(exe.clone(), exe.clone(), initial_cores, mode);
+                    state.new_rule_exe.clear();
+                    state.feedback_banner = Some((
+                        format!("Added persistent core rule for '{}'.", exe),
+                        true,
+                    ));
                 }
 
                 ui.add(
                     egui::TextEdit::singleline(&mut state.new_rule_exe)
-                        .hint_text("Add exe (e.g. obs64.exe)")
-                        .desired_width(175.0),
+                        .hint_text("Add exe (e.g. VALORANT-Win64-Shipping.exe)")
+                        .desired_width(210.0),
                 );
             });
         });
@@ -1265,7 +1108,6 @@ fn render_rules_panel(
                         .processes
                         .iter()
                         .any(|p| normalize_exe_name(&p.name) == rule_norm);
-                    let is_game = is_game_process(engine, &rule.exe_name);
                     let is_editing = state
                         .selected_exe
                         .as_deref()
@@ -1324,9 +1166,6 @@ fn render_rules_panel(
                                         }),
                                 );
 
-                                if is_game {
-                                    widgets::status_pill(ui, "GAME", theme::ACCENT_GAME, None);
-                                }
                                 if is_running {
                                     widgets::status_pill(ui, "Running", theme::STATUS_OK, None);
                                 }
@@ -1406,13 +1245,11 @@ fn render_rules_panel(
         }
 
         if let Some(rule) = edit_rule {
-            let is_game = is_game_process(engine, &rule.exe_name);
             state.select_process(
                 rule.exe_name.clone(),
                 rule.exe_name.clone(),
                 rule.core_indices,
                 rule.mode,
-                is_game,
             );
             state.feedback_banner = Some((
                 format!("Loaded rule for '{}' into the core picker.", rule.exe_name),
@@ -1553,7 +1390,7 @@ fn render_named_presets_panel(
                         ))
                         .clicked()
                     {
-                        load_preset_into_picker(engine, mask, state);
+                        load_preset_into_picker(mask, state);
                     }
                 }
             });
@@ -1647,7 +1484,7 @@ fn render_named_presets_panel(
         }
 
         if let Some(m) = load_mask {
-            load_preset_into_picker(engine, &m, state);
+            load_preset_into_picker(&m, state);
         }
 
         if let Some(m) = duplicate_mask {
@@ -1696,18 +1533,11 @@ fn render_named_presets_panel(
     });
 }
 
-fn load_preset_into_picker(engine: &AllocatorEngine, mask: &CoreMask, state: &mut CoresState) {
+fn load_preset_into_picker(mask: &CoreMask, state: &mut CoresState) {
     state.picker_cores = mask.core_indices.clone();
     state.picker_cores.sort_unstable();
     state.picker_cores.dedup();
-    let is_game = state
-        .selected_exe
-        .as_deref()
-        .map(|exe| is_game_process(engine, exe))
-        .unwrap_or(false);
-    if is_game {
-        state.picker_mode = CoreRestrictionMode::CpuSet;
-    } else if mask.mode != CoreRestrictionMode::None {
+    if mask.mode != CoreRestrictionMode::None {
         state.picker_mode = mask.mode;
     }
     state.feedback_banner = Some((
@@ -1756,35 +1586,67 @@ mod tests {
     }
 
     #[test]
-    fn select_process_enforces_cpuset_for_games_and_dedups() {
+    fn select_process_allows_both_cpuset_and_affinity_for_valorant() {
         let mut state = CoresState::default();
+
+        // Hard Affinity must be preserved (NOT coerced to CpuSet) on Valorant
         state.select_process(
             "VALORANT-Win64-Shipping.exe".to_string(),
             "Valorant".to_string(),
             vec![4, 2, 4, 0, 1],
             CoreRestrictionMode::Affinity,
-            true,
+        );
+        assert_eq!(state.picker_mode, CoreRestrictionMode::Affinity);
+        assert_eq!(state.picker_cores, vec![0, 1, 2, 4]);
+
+        // CPU Set must also work cleanly
+        state.select_process(
+            "VALORANT-Win64-Shipping.exe".to_string(),
+            "Valorant".to_string(),
+            vec![6, 2, 0],
+            CoreRestrictionMode::CpuSet,
         );
         assert_eq!(state.picker_mode, CoreRestrictionMode::CpuSet);
-        assert_eq!(state.picker_cores, vec![0, 1, 2, 4]);
+        assert_eq!(state.picker_cores, vec![0, 2, 6]);
     }
 
     #[test]
-    fn build_process_entries_marks_anti_cheat_blocked_and_pins_game_first() {
-        let engine = test_demo_engine();
+    fn build_process_entries_includes_valorant_and_vgc_without_lockouts() {
+        let mut engine = test_demo_engine();
+        engine.upsert_process_core_rule(ProcessCoreRule {
+            exe_name: "VALORANT-Win64-Shipping.exe".to_string(),
+            core_indices: vec![0, 1, 2, 3],
+            mode: CoreRestrictionMode::Affinity,
+            enabled: true,
+        });
+        engine.upsert_process_core_rule(ProcessCoreRule {
+            exe_name: "vgc.exe".to_string(),
+            core_indices: vec![12, 13],
+            mode: CoreRestrictionMode::CpuSet,
+            enabled: true,
+        });
+        engine.tick();
+
         let entries = build_process_entries(&engine, engine.snapshot());
         assert!(!entries.is_empty());
-        assert!(entries[0].is_target_game);
+
+        let valorant = entries
+            .iter()
+            .find(|e| e.norm_key == "valorant-win64-shipping")
+            .expect("demo mode should include VALORANT-Win64-Shipping.exe");
+        assert_eq!(valorant.effective_cores, Some(vec![0, 1, 2, 3]));
+        assert_eq!(valorant.effective_mode, CoreRestrictionMode::Affinity);
+
         let vgc = entries
             .iter()
             .find(|e| e.norm_key == "vgc")
             .expect("demo mode should include vgc.exe");
-        assert!(vgc.is_hard_blocked_ac);
-        assert!(vgc.effective_cores.is_none());
+        assert_eq!(vgc.effective_cores, Some(vec![12, 13]));
+        assert_eq!(vgc.effective_mode, CoreRestrictionMode::CpuSet);
     }
 
     #[test]
-    fn cores_tab_renders_cleanly_in_demo_mode() {
+    fn cores_tab_renders_cleanly_in_demo_mode_with_valorant_selected() {
         let mut engine = test_demo_engine();
         engine.upsert_process_core_rule(ProcessCoreRule {
             exe_name: "Spotify.exe".to_string(),

@@ -41,13 +41,13 @@ pub trait PlatformBackend: Send + Sync {
     fn cpu_topology(&self) -> CpuTopology;
 
     /// Applies RAM cap (Job Object / working set soft bounds & trim), CPU rate cap,
-    /// EcoQoS efficiency mode, and priority class to the specified background app PIDs.
+    /// EcoQoS efficiency mode, and priority class to the specified app PIDs.
     ///
     /// Core pinning (CPU Sets and Hard Affinity) is intentionally handled separately by
     /// [`PlatformBackend::apply_core_mask`] so CPU Set and Hard Affinity modes never conflict.
     ///
-    /// Implementations must NEVER target anti-cheat or protected game processes and should
-    /// gracefully skip `ERROR_ACCESS_DENIED` PIDs rather than failing the whole app group.
+    /// Implementations skip kernel/self PIDs (`0`, `4`, current PID) and gracefully record
+    /// `ERROR_ACCESS_DENIED` PIDs rather than failing the whole app group.
     fn apply_background_budget(
         &mut self,
         pids: &[u32],
@@ -59,10 +59,9 @@ pub trait PlatformBackend: Send + Sync {
     /// Applies a CPU core restriction (`CoreRestrictionMode::CpuSet` or `CoreRestrictionMode::Affinity`)
     /// to the given PIDs, automatically clearing any conflicting previous mode first.
     ///
-    /// - Anti-cheat services (`vgc`, `vgtray`, `EasyAntiCheat`, `BEService`, `BEDaisy`, `faceitservice`)
-    ///   MUST always be hard-blocked.
-    /// - When `is_game_process == true`, only low-privilege `CoreRestrictionMode::CpuSet`
-    ///   (`PROCESS_SET_LIMITED_INFORMATION` / `THREAD_SET_LIMITED_INFORMATION`) is permitted.
+    /// - Only system kernel PIDs (`0`, `4`) and System Budgeter's own PID are skipped.
+    /// - Both `CoreRestrictionMode::CpuSet` and `CoreRestrictionMode::Affinity` are permitted
+    ///   for every user process using official non-memory-invasive OS scheduling APIs.
     /// - When `mode == CoreRestrictionMode::None`, clears any previously applied core mask.
     fn apply_core_mask(
         &mut self,
@@ -76,7 +75,7 @@ pub trait PlatformBackend: Send + Sync {
     /// Clears BOTH CPU Sets and Hard Affinity restrictions on the specified PIDs.
     fn clear_core_mask(&mut self, pids: &[u32]) -> Result<String, String>;
 
-    /// Optional priority/affinity boost for unprotected games when Anti-Cheat Safe Mode is disabled.
+    /// Optional priority/affinity boost for a process PID.
     /// Pass `game_core_mask == 0` to boost priority without altering affinity/CPU Sets.
     fn boost_unprotected_game(&mut self, pid: u32, game_core_mask: usize)
         -> Result<String, String>;

@@ -127,31 +127,28 @@ jobs:
           name: "System Budgeter ${{ github.ref_name }}"
           generate_release_notes: true
           body: |
-            ## System Budgeter ${{ github.ref_name }} — Anti-Cheat-Safe Windows Game CPU & RAM Resource Budgeter
+            ## System Budgeter ${{ github.ref_name }} — Windows CPU Core Control & RAM/CPU Resource Budgeter
 
-            *(Rebranded from CoreAlloc with a new minimalist 3-bar resource-meter logo embedded across the Windows `.exe`, window titlebar/taskbar, System Tray, and desktop UI.)*
+            *(Minimalist 3-bar resource-meter logo embedded across the Windows `.exe`, window titlebar/taskbar, System Tray, and desktop UI.)*
 
             ### Quick Download (No Coding Required)
-            - **`SystemBudgeter-Windows-x64.exe`** — Single-file portable Windows x64 executable with the embedded System Budgeter app icon. Double-click to run (right-click **Run as Administrator** for full Job Object enforcement and High Performance Power Plan switching).
+            - **`SystemBudgeter-Windows-x64.exe`** — Single-file portable Windows x64 executable with the embedded System Budgeter app icon. Double-click to run (right-click **Run as Administrator** for full Job Object enforcement, elevated process core control, and High Performance Power Plan switching).
             - **`SystemBudgeter-Windows-x64-Portable.zip`** — Portable archive containing `SystemBudgeter.exe`, `README.md`, and `LICENSE`.
 
-            ### What's New in v2.2.0
-            - **CPU Set Setter-Style Vertical Checkbox Core Picker:** Replaced boxed core tiles with sleek vertical multi-column checkbox lists (`P-Core 0 T0`, `P-Core 0 T1`, ..., `E-Core 4`, ... on Intel Hybrid CPUs; per-CCD columns on AMD Dual-CCD; clean multi-column splits up to 64+ threads) featuring crisp vector checkmarks, blue hover/focus outlines, click-and-drag multi-core painting, keyboard navigation, and `Mask type:` right underneath—available in both the **CPU Cores** tab and Dashboard inline `Custom...` panels.
-            - **Fixed Opening & Controlling System Budgeter From the System Tray:** Resolved the Windows hidden-window wakeup bug where hiding to the tray (`SW_HIDE`) or launching `--minimized` prevented `eframe`/`winit` from receiving `WM_PAINT`. Single-clicking or double-clicking the tray icon, choosing **Open System Budgeter**, or re-launching the `.exe` now directly restores and focuses the window via Win32 (`ShowWindowAsync` + `SetWindowPos` + `SetForegroundWindow`), while **Engage / Pause Budget**, **Restore All Masks**, and **Quit & Restore** execute instantaneously in the background watchdog thread even while hidden.
+            ### What's New in v2.3.0
+            - **Removed the Dashboard `TARGET GAME` Card:** Completely removed the red `TARGET GAME` (`game.exe`) card from the Dashboard and unified application management under **`+ Add App`**, so any app (Valorant, Spotify, Discord, Chrome, OBS, etc.) can be added as a first-class customizable card with RAM Budget, CPU Cap, Priority, EcoQoS, Core Pin, Working-Set Trim, and inline vertical checkbox Core Picker.
+            - **Removed Artificial "Protected" & "BLOCKED" Lockouts for Full Per-Process Customization:** Removed all artificial process-name lockouts (`Protected`, `Vanguard Protected`, `BLOCKED (Anti-Cheat)`, `CPU Set Only` restrictions, and the top-bar `SHIELD: Anti-Cheat Safe` pill) across the Dashboard, **CPU Cores** tab, **Profiles & Settings**, allocator engine, and Win32 backend.
+            - **Full `CPU Set` & `Hard Affinity` Control on Every User Process:** Both **`CPU Set (Soft Hint)`** (`SetProcessDefaultCpuSets` + per-thread `SetThreadSelectedCpuSets`) and **`Hard Affinity (Strict)`** (`SetProcessAffinityMask`) are now enabled and clickable for **every** user process—including `VALORANT-Win64-Shipping.exe` and any other game or utility—skipping only Windows kernel PIDs (`0`, `4`) and System Budgeter's own PID.
+            - **Sanitized CPU & RAM Percentage Readouts:** Eliminated `-0.0%` display artifacts across Dashboard cards, live bars, CPU heatmap, and footer telemetry while keeping full backward compatibility with v1/v2 `profiles.json` files.
 
-            ### Highlights from v2.1.x
-            - **Zero Duplicate Tray Icons & Single-Instance Guard (`v2.1.1`):** Deterministic `TrayIconMachine` (`NIM_ADD` at most once per process, `NIM_MODIFY` on updates), named single-instance mutex (`Local\SystemBudgeter_SingleInstance_Mutex`), and clean `NIM_DELETE` teardown on exit/logoff/Explorer restart.
-            - **Unified Branding & Persistent Process Core Rules (`v2.1.0`):** Minimalist 3-bar System Budgeter icon embedded across `.exe`, window titlebar, taskbar, System Tray, and UI; searchable per-process core rules applied automatically per newly spawned PID; and high-contrast RAM/CPU limiter sliders.
+            ### Highlights from v2.2.0 & v2.1.x
+            - **CPU Set Setter-Style Vertical Checkbox Core Picker (`v2.2.0`):** Multi-column vertical checkbox core picker (`P-Core 0 T0`, `P-Core 0 T1`, ..., `E-Core 4`, ... on Intel Hybrid; per-CCD columns on AMD Dual-CCD) with click-and-drag painting, keyboard navigation, and `Mask type:` right underneath.
+            - **Instant System Tray Reopen & Background Controls (`v2.2.0`):** Direct Win32 window restore from tray click / double-click / re-launch plus instant background watchdog handling of **Engage / Pause Budget**, **Restore All Masks**, and **Quit & Restore** even while hidden.
+            - **Zero Duplicate Tray Icons & Single-Instance Guard (`v2.1.1`):** Deterministic `TrayIconMachine`, named single-instance mutex (`Local\SystemBudgeter_SingleInstance_Mutex`), and clean `NIM_DELETE` teardown on exit.
+            - **Unified Branding & Persistent Process Core Rules (`v2.1.0`):** Minimalist 3-bar System Budgeter icon across `.exe`, window, tray, and UI; persistent per-process core rules applied automatically per newly spawned PID; and high-contrast RAM/CPU limiter sliders.
 
-            ### Core Capabilities
-            - **Background & System Tray Mode:** Closing the window silently minimizes System Budgeter to the Windows System Tray while a dedicated background watchdog thread (`sysbudget-watchdog`) continues enforcing rules and auto-detecting games with near-0% GUI overhead. Includes right-click tray controls (**Open System Budgeter**, **Engage/Pause Budget**, **Restore All Masks**, **Quit & Restore**), **Start with Windows**, and `--minimized` / `--tray` launch support.
-            - **CPU Set Setter-Style Core Control:** Native Windows **CPU Sets** (`SetProcessDefaultCpuSets` + per-thread `SetThreadSelectedCpuSets`) alongside conflict-free **Hard Affinity** for background apps.
-            - **Real Hardware Topology & Live Heatmap:** Detects Intel Hybrid P/E-Cores, AMD Dual-CCD / Multi-LLC domains, and SMT/Hyper-Threading via `GetSystemCpuSetInformation`, auto-generating masks (**P-Cores Only**, **E-Cores Only**, **CCD 0**, **CCD 1**, **No-SMT**) with an interactive click-and-drag checkbox Core Picker and live per-core usage heatmap.
-            - **RAM & CPU Resource Budgeting:** Preserves the honest, reversible **Valorant + Spotify + Discord (45% -> 27% / 9% / 9%)** preset with Windows Job Object CPU hard caps, working-set soft caps/trimming, priority classes, EcoQoS, and High Performance Power Plan switching.
-
-            ### Anti-Cheat Safety Guarantee
-            - **Zero** memory injection, **zero** DLL hooks, **zero** `PROCESS_VM_READ`/`PROCESS_VM_WRITE`/`PROCESS_ALL_ACCESS`, and **zero** kernel drivers.
-            - Kernel anti-cheat services (`vgc`, `vgtray`, `vgk`, `EasyAntiCheat*`, `BEService`, `BEDaisy`, `faceitservice`) are strictly hard-blocked across all code paths.
+            ### Legitimate Win32 Scheduling APIs & Clean Restore Guarantee
+            - **Zero** memory injection, **zero** DLL hooks, **zero** `PROCESS_VM_READ`/`PROCESS_VM_WRITE`/`PROCESS_ALL_ACCESS`, and **zero** kernel drivers—uses strictly documented Windows scheduling APIs (`SetProcessDefaultCpuSets`, `SetThreadSelectedCpuSets`, `SetProcessAffinityMask`, Job Objects, `SetPriorityClass`, EcoQoS, and `SetProcessWorkingSetSizeEx`).
             - Automatically restores all Windows CPU Sets, core affinities, Job Objects, priorities, EcoQoS states, and power plans on exit.
           files: |
             release-assets/SystemBudgeter-Windows-x64.exe

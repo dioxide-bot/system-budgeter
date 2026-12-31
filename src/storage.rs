@@ -457,4 +457,58 @@ mod tests {
         assert_eq!(imported.background_apps[0].ram_budget_pct, 50.0);
         assert_eq!(imported.background_apps[0].cpu_cap_pct, 1.0);
     }
+
+    #[test]
+    fn loads_v2_3_json_with_valorant_in_apps_and_omitted_legacy_flags() {
+        let v2_3_json = r#"{
+            "version": 2,
+            "active_profile_index": 0,
+            "profiles": [
+                {
+                    "id": "valorant-custom",
+                    "name": "Valorant Custom",
+                    "description": "Direct per-app Valorant rule without legacy flags",
+                    "target_ram_total_pct": 50.0,
+                    "game_ram_target_pct": 25.0,
+                    "background_apps": [
+                        {
+                            "app_name": "Valorant",
+                            "exe_name": "VALORANT-Win64-Shipping.exe",
+                            "enabled": true,
+                            "ram_budget_pct": 25.0,
+                            "cpu_cap_pct": 100.0,
+                            "core_mode": "Affinity",
+                            "custom_core_indices": [0, 1, 2, 3, 4, 5]
+                        }
+                    ]
+                }
+            ],
+            "process_core_rules": [
+                {
+                    "exe_name": "VALORANT-Win64-Shipping.exe",
+                    "core_indices": [0, 1, 2, 3],
+                    "mode": "Affinity",
+                    "enabled": true
+                }
+            ]
+        }"#;
+
+        let loaded = load_store_from_str(v2_3_json).expect("v2.3 JSON should load cleanly");
+        assert_eq!(loaded.profiles.len(), 1);
+        assert!(!loaded.profiles[0].anti_cheat_safe_mode);
+        assert_eq!(loaded.profiles[0].background_apps.len(), 1);
+        assert_eq!(
+            loaded.profiles[0].background_apps[0].core_mode,
+            CoreRestrictionMode::Affinity
+        );
+        assert_eq!(
+            loaded.profiles[0].background_apps[0].custom_core_indices,
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        assert_eq!(loaded.process_core_rules.len(), 1);
+        assert_eq!(
+            loaded.process_core_rules[0].mode,
+            CoreRestrictionMode::Affinity
+        );
+    }
 }

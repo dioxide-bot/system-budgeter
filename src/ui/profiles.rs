@@ -102,7 +102,7 @@ fn render_profiles_editor(
             Some("Switch, duplicate, or reset built-in gaming profiles"),
         );
 
-        let profiles_meta: Vec<(usize, String, String, f32, f32, usize)> = engine
+        let profiles_meta: Vec<(usize, String, f32, usize)> = engine
             .profiles()
             .iter()
             .enumerate()
@@ -110,8 +110,6 @@ fn render_profiles_editor(
                 (
                     i,
                     p.name.clone(),
-                    p.target_game_exe.clone(),
-                    p.game_ram_target_pct,
                     p.target_ram_total_pct,
                     p.background_apps.len(),
                 )
@@ -123,7 +121,7 @@ fn render_profiles_editor(
         let mut select_idx: Option<usize> = None;
         let mut delete_idx: Option<usize> = None;
 
-        for (idx, name, exe, game_pct, pool_pct, app_count) in profiles_meta {
+        for (idx, name, pool_pct, app_count) in profiles_meta {
             let is_active = idx == active_idx;
             let border = if is_active {
                 theme::ACCENT_GAME
@@ -158,8 +156,8 @@ fn render_profiles_editor(
                             });
                             ui.label(
                                 RichText::new(format!(
-                                    "{}  |  Game {:.0}% / Pool {:.0}%  |  {} bg apps",
-                                    exe, game_pct, pool_pct, app_count
+                                    "RAM Pool {:.0}%  |  {} configured apps",
+                                    pool_pct, app_count
                                 ))
                                 .monospace()
                                 .size(11.0)
@@ -219,12 +217,12 @@ fn render_profiles_editor(
                 engine.add_profile(ResourceProfile {
                     id,
                     name,
-                    description: "Custom user gaming budget profile.".to_string(),
+                    description: "Custom user resource budget profile.".to_string(),
                     target_game_exe: "game.exe".to_string(),
-                    target_game_display_name: "My Game".to_string(),
+                    target_game_display_name: "My App".to_string(),
                     target_ram_total_pct: 50.0,
                     game_ram_target_pct: 32.0,
-                    anti_cheat_safe_mode: true,
+                    anti_cheat_safe_mode: false,
                     auto_activate_on_game: true,
                     enable_high_performance_power: true,
                     reserved_game_cores: 0,
@@ -285,7 +283,7 @@ fn render_profiles_editor(
         widgets::section_header(
             ui,
             "Active Profile Configuration",
-            Some("Tune target game, RAM pool headroom, cores & safety"),
+            Some("Tune RAM pool, primary/background core split, and automation"),
         );
 
         let (allocated_pct, remaining_pct, total_pool_pct) = {
@@ -307,19 +305,7 @@ fn render_profiles_editor(
                     ui.end_row();
 
                     ui.label(
-                        RichText::new("Game Display Name")
-                            .size(12.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut profile.target_game_display_name)
-                            .hint_text("e.g. Valorant")
-                            .desired_width(ui.available_width().min(280.0)),
-                    );
-                    ui.end_row();
-
-                    ui.label(
-                        RichText::new("Target Game .exe")
+                        RichText::new("Watchdog Trigger .exe")
                             .size(12.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -356,32 +342,7 @@ fn render_profiles_editor(
                     ui.end_row();
 
                     ui.label(
-                        RichText::new("Game Headroom %")
-                            .size(12.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                    ui.horizontal(|ui| {
-                        let slider_w = (ui.available_width() - 140.0).clamp(120.0, 190.0);
-                        theme::add_accent_slider(
-                            ui,
-                            egui::Slider::new(&mut profile.game_ram_target_pct, 10.0..=85.0)
-                                .step_by(1.0)
-                                .suffix("%"),
-                            theme::ACCENT_GAME,
-                            slider_w,
-                        );
-                        let mb = total_ram_mb * (profile.game_ram_target_pct as f64 / 100.0);
-                        ui.label(
-                            RichText::new(format!("({:.1} GB)", mb / 1024.0))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme::ACCENT_GAME),
-                        );
-                    });
-                    ui.end_row();
-
-                    ui.label(
-                        RichText::new("Reserved Game Cores")
+                        RichText::new("Reserved Primary Cores")
                             .size(12.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -414,22 +375,6 @@ fn render_profiles_editor(
             // Profile switches
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(16.0, 6.0);
-                ui.horizontal(|ui| {
-                    widgets::toggle_switch(ui, &mut profile.anti_cheat_safe_mode);
-                    ui.label(
-                        RichText::new("Anti-Cheat Safe Mode")
-                            .size(12.5)
-                            .strong()
-                            .color(if profile.anti_cheat_safe_mode {
-                                theme::STATUS_OK
-                            } else {
-                                theme::ACCENT_AMBER
-                            }),
-                    )
-                    .on_hover_text(
-                        "Recommended ON: System Budgeter never opens process handles on Valorant, Vanguard, EAC, or BattlEye.",
-                    );
-                });
 
                 ui.horizontal(|ui| {
                     widgets::toggle_switch(ui, &mut profile.auto_activate_on_game);
@@ -438,7 +383,7 @@ fn render_profiles_editor(
                             .size(12.5)
                             .color(theme::TEXT_SECONDARY),
                     )
-                    .on_hover_text("Automatically engage budget when target game launches and restore when it exits.");
+                    .on_hover_text("Automatically engage budget when the watchdog trigger .exe launches and restore when it exits.");
                 });
 
                 ui.horizontal(|ui| {
@@ -452,9 +397,15 @@ fn render_profiles_editor(
                 });
             });
 
+            let apps_ram_sum: f32 = profile
+                .background_apps
+                .iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.ram_budget_pct)
+                .sum();
             (
-                profile.allocated_total_ram_pct(),
-                profile.budget_remaining_pct(),
+                apps_ram_sum,
+                profile.target_ram_total_pct - apps_ram_sum,
                 profile.target_ram_total_pct,
             )
         };
@@ -463,7 +414,7 @@ fn render_profiles_editor(
             theme::callout_frame(theme::ACCENT_AMBER).show(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Budget Note: Game + background budgets total {:.1}%, exceeding the {:.0}% active pool target by {:.1}%.",
+                        "Budget Note: Configured app budgets total {:.1}%, exceeding the {:.0}% active pool target by {:.1}%.",
                         allocated_pct,
                         total_pool_pct,
                         remaining_pct.abs()
@@ -605,7 +556,7 @@ fn render_background_settings_card(
                     .color(theme::TEXT_PRIMARY),
             )
             .on_hover_text(
-                "Clicking the window Close (X) button hides System Budgeter to the Windows System Tray while the background watchdog thread continues monitoring games.",
+                "Clicking the window Close (X) button hides System Budgeter to the Windows System Tray while the background watchdog thread continues enforcing rules.",
             );
         });
 
@@ -651,26 +602,6 @@ fn render_background_settings_card(
             )
             .on_hover_text(
                 "Automatically release all Job Objects and restore CPU Sets, affinities, priorities, EcoQoS, and power plan when quitting System Budgeter.",
-            );
-        });
-
-        // Toggle 5: Apply CPU Set Hint to Target Game
-        ui.horizontal(|ui| {
-            if widgets::toggle_switch(ui, &mut settings.allow_cpu_set_on_games).changed() {
-                settings_changed = true;
-            }
-            ui.label(
-                RichText::new("Apply CPU Set Hint to Target Game")
-                    .size(12.5)
-                    .strong()
-                    .color(if settings.allow_cpu_set_on_games {
-                        theme::ACCENT_CYAN
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-            )
-            .on_hover_text(
-                "Uses low-privilege Windows CPU Sets (SetProcessDefaultCpuSets / SetThreadSelectedCpuSets) with zero memory injection.\nIf Riot Vanguard or another kernel anti-cheat restricts the game handle, System Budgeter silently skips it and gracefully falls back to isolating background apps.",
             );
         });
 
