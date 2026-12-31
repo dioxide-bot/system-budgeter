@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use chrono::Utc;
 
 use crate::models::{
-    builtin_ccd_mask_id, normalize_exe_name, AppBudgetRule, AppRuntimeStatus, AppSettings,
-    AppStatusKind, CoreMask, CorePartition, CoreRestrictionMode, CpuTopology, EnforcementLogEntry,
-    LogSeverity, PriorityClass, ProcessInfo, ResourceProfile, SystemSnapshot, MASK_ID_ALL_CORES,
-    MASK_ID_BG_CORES, MASK_ID_E_CORES, MASK_ID_GAME_CORES, MASK_ID_NO_SMT, MASK_ID_P_CORES,
+    builtin_ccd_mask_id, format_core_indices_summary, normalize_exe_name, AppBudgetRule,
+    AppRuntimeStatus, AppSettings, AppStatusKind, CoreMask, CorePartition, CoreRestrictionMode,
+    CpuTopology, EnforcementLogEntry, LogSeverity, PriorityClass, ProcessCoreRule, ProcessInfo,
+    ResourceProfile, SystemSnapshot, MASK_ID_ALL_CORES, MASK_ID_BG_CORES, MASK_ID_E_CORES,
+    MASK_ID_GAME_CORES, MASK_ID_NO_SMT, MASK_ID_P_CORES,
 };
 use crate::platform::{create_default_backend, PlatformBackend, TrayStatusUpdate};
 use crate::storage::{
@@ -19,7 +20,7 @@ const MAX_LOG_ENTRIES: usize = 250;
 const MIB: u64 = 1024 * 1024;
 const MIN_ENFORCED_RAM_BYTES: u64 = 64 * MIB;
 
-/// Kernel anti-cheat drivers and background anti-cheat services that CoreAlloc MUST NEVER
+/// Kernel anti-cheat drivers and background anti-cheat services that System Budgeter MUST NEVER
 /// open handles to, budget, boost, or apply any CPU Set / Affinity mask to under any circumstances.
 pub const ANTI_CHEAT_SERVICE_EXES: &[&str] = &[
     // Riot Vanguard services
@@ -88,7 +89,7 @@ pub const ANTI_CHEAT_PROTECTED_EXES: &[&str] = &[
 ];
 
 /// Returns `true` if `process_name` is a kernel anti-cheat driver or anti-cheat service.
-/// These processes are strictly hard-blocked from ALL CoreAlloc operations (including CPU Sets).
+/// These processes are strictly hard-blocked from ALL System Budgeter operations (including CPU Sets).
 pub fn is_anti_cheat_service(process_name: &str) -> bool {
     let norm = normalize_exe_name(process_name);
     if norm.is_empty() {
@@ -100,6 +101,15 @@ pub fn is_anti_cheat_service(process_name: &str) -> bool {
             || norm.starts_with("battleye")
             || norm.starts_with("faceitservice")
     })
+}
+
+/// Returns `true` if any comma-separated executable in `exe_pattern` is a kernel anti-cheat service.
+fn is_any_anti_cheat_service(exe_pattern: &str) -> bool {
+    exe_pattern
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(is_anti_cheat_service)
 }
 
 /// Returns `true` if `process_name` matches a kernel anti-cheat service or anti-cheat protected game.
@@ -325,6 +335,7 @@ pub struct AllocatorEngine {
     active_profile_index: usize,
     cpu_topology: CpuTopology,
     core_masks: Vec<CoreMask>,
+    process_core_rules: Vec<ProcessCoreRule>,
     settings: AppSettings,
     enforcement_enabled: bool,
     auto_activated: bool,
@@ -336,18 +347,24 @@ pub struct AllocatorEngine {
     logs: Vec<EnforcementLogEntry>,
     last_enforced: HashMap<String, LastEnforcedKey>,
     last_game_mask: Option<LastGameMaskKey>,
+    applied_process_rule_pids: HashMap<u32, (String, Vec<usize>, CoreRestrictionMode)>,
     boosted_game_pids: HashSet<u32>,
     dirty_needs_restore: bool,
 }
 
 impl AllocatorEngine {
     /// Creates a new engine with the default platform backend and persisted (or built-in) profiles,
-    /// custom core masks, and settings.
+    /// custom core masks, process core rules, and settings.
     pub fn new(demo_mode: bool) -> Self {
         let store = load_default_store();
         let backend = create_default_backend(demo_mode);
-        let mut engine =
-            Self::with_backend_and_store(backend, store.profiles, store.core_masks, store.settings);
+        let mut engine = Self::with_backend_and_full_store(
+            backend,
+            store.profiles,
+            store.core_masks,
+            store.process_core_rules,
+            store.settings,
+        );
         engine.active_profile_index = store
             .active_profile_index
             .min(engine.profiles.len().saturating_sub(1));
@@ -368,8 +385,20 @@ impl AllocatorEngine {
     /// Creates an engine with an explicit backend, profiles, custom core masks, and settings.
     pub fn with_backend_and_store(
         backend: Box<dyn PlatformBackend>,
+        profiles: Vec<ResourceProfile>,
+        custom_masks: Vec<CoreMask>,
+        settings: AppSettings,
+    ) -> Self {
+        Self::with_backend_and_full_store(backend, profiles, custom_masks, Vec::new(), settings)
+    }
+
+    /// Creates an engine with an explicit backend, profiles, custom core masks,
+    /// persistent process core rules, and settings.
+    pub fn with_backend_and_full_store(
+        backend: Box<dyn PlatformBackend>,
         mut profiles: Vec<ResourceProfile>,
         custom_masks: Vec<CoreMask>,
+        process_core_rules: Vec<ProcessCoreRule>,
         mut settings: AppSettings,
     ) -> Self {
         if profiles.is_empty() {
@@ -391,12 +420,32 @@ impl AllocatorEngine {
             }
         }
 
+        let mut clean_rules = Vec::new();
+        for mut rule in process_core_rules {
+            let trimmed = rule.exe_name.trim().to_string();
+            if trimmed.is_empty() || is_any_anti_cheat_service(&trimmed) {
+                continue;
+            }
+            rule.exe_name = trimmed;
+            rule.core_indices.retain(|&c| c < logical_cores);
+            rule.core_indices.sort_unstable();
+            rule.core_indices.dedup();
+            let norm = normalize_exe_name(&rule.exe_name);
+            if !clean_rules
+                .iter()
+                .any(|r: &ProcessCoreRule| normalize_exe_name(&r.exe_name) == norm)
+            {
+                clean_rules.push(rule);
+            }
+        }
+
         let mut engine = Self {
             backend,
             profiles,
             active_profile_index: 0,
             cpu_topology,
             core_masks,
+            process_core_rules: clean_rules,
             settings,
             enforcement_enabled: false,
             auto_activated: false,
@@ -408,12 +457,13 @@ impl AllocatorEngine {
             logs: Vec::new(),
             last_enforced: HashMap::new(),
             last_game_mask: None,
+            applied_process_rule_pids: HashMap::new(),
             boosted_game_pids: HashSet::new(),
             dirty_needs_restore: false,
         };
         engine.push_log(
             LogSeverity::Info,
-            "CoreAlloc",
+            crate::branding::APP_NAME,
             format!(
                 "Engine v{} initialized with backend: {} ({} logical / {} physical cores)",
                 env!("CARGO_PKG_VERSION"),
@@ -526,13 +576,17 @@ impl AllocatorEngine {
                 );
                 self.enforcement_enabled = false;
                 self.auto_activated = false;
-                self.perform_restore_internal();
+                self.perform_restore_internal(true);
             }
         }
 
         self.core_partition = partition_cores(snap.logical_cores, profile.reserved_game_cores);
         self.refresh_builtin_masks();
         let total_ram_bytes = snap.total_ram_bytes;
+
+        // CPU Set Setter-style persistent per-executable rules apply to newly seen PIDs
+        // automatically regardless of whether budget enforcement is engaged.
+        let rule_controlled_pids = self.apply_process_core_rules(&snap.processes, &profile);
 
         // Power plan management.
         if self.enforcement_enabled {
@@ -570,6 +624,11 @@ impl AllocatorEngine {
             .filter(|p| !is_anti_cheat_service(&p.name))
             .map(|p| p.pid)
             .collect();
+        let profile_game_pids: Vec<u32> = safe_game_pids
+            .iter()
+            .copied()
+            .filter(|pid| !rule_controlled_pids.contains(pid))
+            .collect();
         let game_ram_bytes: u64 = matching_game_procs.iter().map(|p| p.ram_bytes).sum();
         let game_cpu_pct: f32 = matching_game_procs.iter().map(|p| p.cpu_pct).sum();
         let game_is_protected = is_anti_cheat_protected_process(&profile.target_game_exe)
@@ -584,13 +643,28 @@ impl AllocatorEngine {
         };
 
         let resolved_game_mask = self.resolve_game_core_mask(&profile);
+        let matching_game_process_rule = self.find_enabled_process_rule(&profile.target_game_exe);
         let mut game_applied_mask_label: Option<String> = None;
         let mut game_applied_mode = CoreRestrictionMode::None;
 
         let game_notes = if !game_running {
             format!("Waiting for {}", profile.target_game_exe)
         } else if !self.enforcement_enabled {
-            "Detected (enforcement paused)".to_string()
+            if let Some((rule_label, rule_cores, _)) = matching_game_process_rule {
+                if self.settings.allow_cpu_set_on_games {
+                    game_applied_mask_label = Some(rule_label.clone());
+                    game_applied_mode = CoreRestrictionMode::CpuSet;
+                    format!(
+                        "Process rule active: CPU Set {} ({} cores) • budget paused",
+                        rule_label,
+                        rule_cores.len()
+                    )
+                } else {
+                    "Detected (enforcement paused)".to_string()
+                }
+            } else {
+                "Detected (enforcement paused)".to_string()
+            }
         } else if safe_game_pids.is_empty() {
             "Anti-cheat service (hard-blocked from handle access)".to_string()
         } else {
@@ -598,53 +672,67 @@ impl AllocatorEngine {
             // Allowed when (!anti_cheat_safe_mode && !game_is_protected)
             // OR (allow_cpu_set_on_games && mode == CpuSet).
             let mut note_parts: Vec<String> = Vec::new();
-            if let Some((mask_name, mask_cores, mask_mode)) = resolved_game_mask {
-                let can_apply_cpuset = mask_mode == CoreRestrictionMode::CpuSet
-                    && self.settings.allow_cpu_set_on_games;
-                let can_apply_affinity = mask_mode == CoreRestrictionMode::Affinity
-                    && !profile.anti_cheat_safe_mode
-                    && !game_is_protected;
+            if let Some((rule_label, rule_cores, _)) = matching_game_process_rule {
+                if self.settings.allow_cpu_set_on_games && profile_game_pids.is_empty() {
+                    game_applied_mask_label = Some(rule_label.clone());
+                    game_applied_mode = CoreRestrictionMode::CpuSet;
+                    note_parts.push(format!(
+                        "CPU Set: {} ({} cores)",
+                        rule_label,
+                        rule_cores.len()
+                    ));
+                }
+            }
+            if !profile_game_pids.is_empty() {
+                if let Some((mask_name, mask_cores, mask_mode)) = resolved_game_mask {
+                    let can_apply_cpuset = mask_mode == CoreRestrictionMode::CpuSet
+                        && self.settings.allow_cpu_set_on_games;
+                    let can_apply_affinity = mask_mode == CoreRestrictionMode::Affinity
+                        && !profile.anti_cheat_safe_mode
+                        && !game_is_protected;
 
-                if (can_apply_cpuset || can_apply_affinity) && !mask_cores.is_empty() {
-                    let key = LastGameMaskKey {
-                        pids: safe_game_pids.clone(),
-                        core_indices: mask_cores.clone(),
-                        core_mode: mask_mode,
-                    };
-                    let changed = self.last_game_mask.as_ref() != Some(&key);
-                    if changed {
-                        match self.backend.apply_core_mask(
-                            &safe_game_pids,
-                            &game_display,
-                            &mask_cores,
-                            mask_mode,
-                            true,
-                        ) {
-                            Ok(msg) => {
-                                self.last_game_mask = Some(key);
-                                self.dirty_needs_restore = true;
-                                self.push_log(LogSeverity::Success, &game_display, msg);
-                            }
-                            Err(err) => {
-                                self.last_game_mask = Some(key);
-                                self.push_log_dedup(&game_display, LogSeverity::Warning, err);
+                    if (can_apply_cpuset || can_apply_affinity) && !mask_cores.is_empty() {
+                        let key = LastGameMaskKey {
+                            pids: profile_game_pids.clone(),
+                            core_indices: mask_cores.clone(),
+                            core_mode: mask_mode,
+                        };
+                        let changed = self.last_game_mask.as_ref() != Some(&key);
+                        if changed {
+                            match self.backend.apply_core_mask(
+                                &profile_game_pids,
+                                &game_display,
+                                &mask_cores,
+                                mask_mode,
+                                true,
+                            ) {
+                                Ok(msg) => {
+                                    self.last_game_mask = Some(key);
+                                    self.dirty_needs_restore = true;
+                                    self.push_log(LogSeverity::Success, &game_display, msg);
+                                }
+                                Err(err) => {
+                                    self.last_game_mask = Some(key);
+                                    self.push_log_dedup(&game_display, LogSeverity::Warning, err);
+                                }
                             }
                         }
+                        game_applied_mask_label = Some(mask_name.clone());
+                        game_applied_mode = mask_mode;
+                        note_parts.push(format!(
+                            "{}: {} ({} cores)",
+                            mask_mode.short_label(),
+                            mask_name,
+                            mask_cores.len()
+                        ));
+                    } else if mask_mode == CoreRestrictionMode::Affinity
+                        && (profile.anti_cheat_safe_mode || game_is_protected)
+                    {
+                        note_parts.push(
+                            "Hard Affinity blocked by Anti-Cheat Safe Mode (use CPU Set)"
+                                .to_string(),
+                        );
                     }
-                    game_applied_mask_label = Some(mask_name.clone());
-                    game_applied_mode = mask_mode;
-                    note_parts.push(format!(
-                        "{}: {} ({} cores)",
-                        mask_mode.short_label(),
-                        mask_name,
-                        mask_cores.len()
-                    ));
-                } else if mask_mode == CoreRestrictionMode::Affinity
-                    && (profile.anti_cheat_safe_mode || game_is_protected)
-                {
-                    note_parts.push(
-                        "Hard Affinity blocked by Anti-Cheat Safe Mode (use CPU Set)".to_string(),
-                    );
                 }
             }
 
@@ -749,6 +837,11 @@ impl AllocatorEngine {
             safe_pids.sort_unstable();
 
             let (resolved_label, resolved_cores, resolved_mode) = self.resolve_rule_core_mask(rule);
+            let mask_eligible_pids: Vec<u32> = safe_pids
+                .iter()
+                .copied()
+                .filter(|pid| !rule_controlled_pids.contains(pid))
+                .collect();
 
             let (status, notes, applied_label, applied_mode) = if !rule.enabled {
                 (
@@ -794,6 +887,7 @@ impl AllocatorEngine {
                 let (st, note) = self.enforce_background_rule(
                     rule,
                     &safe_pids,
+                    &mask_eligible_pids,
                     enforced_limit_bytes,
                     current_ram_bytes,
                     current_cpu_pct,
@@ -827,12 +921,139 @@ impl AllocatorEngine {
         self.app_statuses = statuses;
     }
 
+    fn sanitize_core_indices(&self, mut cores: Vec<usize>) -> Vec<usize> {
+        let max_cores = self.cpu_topology.logical_count.max(1);
+        cores.retain(|&c| c < max_cores);
+        cores.sort_unstable();
+        cores.dedup();
+        cores
+    }
+
+    fn find_enabled_process_rule(
+        &self,
+        exe_name: &str,
+    ) -> Option<(String, Vec<usize>, CoreRestrictionMode)> {
+        if is_anti_cheat_service(exe_name) {
+            return None;
+        }
+        for rule in &self.process_core_rules {
+            if !rule.enabled
+                || rule.mode == CoreRestrictionMode::None
+                || rule.core_indices.is_empty()
+            {
+                continue;
+            }
+            if rule.matches_process_name(exe_name) {
+                let cores = self.sanitize_core_indices(rule.core_indices.clone());
+                if !cores.is_empty() {
+                    return Some((
+                        format!("Rule: {}", format_core_indices_summary(&cores)),
+                        cores,
+                        rule.mode,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Applies enabled persistent `ProcessCoreRule`s to every newly seen matching PID
+    /// (once per PID, not every tick), regardless of whether budget enforcement is active.
+    /// Returns the set of currently-running PIDs governed by an enabled `ProcessCoreRule`.
+    fn apply_process_core_rules(
+        &mut self,
+        processes: &[ProcessInfo],
+        profile: &ResourceProfile,
+    ) -> HashSet<u32> {
+        let live_pids: HashSet<u32> = processes.iter().map(|p| p.pid).collect();
+        self.applied_process_rule_pids
+            .retain(|pid, _| live_pids.contains(pid));
+
+        let mut controlled = HashSet::new();
+        if self.process_core_rules.is_empty() {
+            return controlled;
+        }
+
+        for proc in processes {
+            if is_anti_cheat_service(&proc.name) {
+                continue;
+            }
+            let matched = self.process_core_rules.iter().find(|r| {
+                r.enabled
+                    && r.mode != CoreRestrictionMode::None
+                    && !r.core_indices.is_empty()
+                    && r.matches_process_name(&proc.name)
+            });
+            let Some(rule) = matched.cloned() else {
+                continue;
+            };
+
+            let cores = self.sanitize_core_indices(rule.core_indices);
+            if cores.is_empty() {
+                continue;
+            }
+
+            let is_game = profile.matches_game_name(&proc.name)
+                || proc.is_anti_cheat_protected
+                || is_anti_cheat_protected_process(&proc.name);
+            let effective_mode = if is_game {
+                CoreRestrictionMode::CpuSet
+            } else {
+                rule.mode
+            };
+            if is_game && !self.settings.allow_cpu_set_on_games {
+                continue;
+            }
+
+            controlled.insert(proc.pid);
+
+            let desired = (
+                normalize_exe_name(&proc.name),
+                cores.clone(),
+                effective_mode,
+            );
+            if self.applied_process_rule_pids.get(&proc.pid) == Some(&desired) {
+                continue;
+            }
+
+            match self.backend.apply_core_mask(
+                &[proc.pid],
+                &proc.name,
+                &cores,
+                effective_mode,
+                is_game,
+            ) {
+                Ok(msg) => {
+                    self.applied_process_rule_pids.insert(proc.pid, desired);
+                    self.dirty_needs_restore = true;
+                    self.push_log(LogSeverity::Success, &proc.name, msg);
+                }
+                Err(err) => {
+                    self.applied_process_rule_pids.insert(proc.pid, desired);
+                    self.push_log_dedup(&proc.name, LogSeverity::Warning, err);
+                }
+            }
+        }
+
+        controlled
+    }
+
     fn resolve_game_core_mask(
         &self,
         profile: &ResourceProfile,
     ) -> Option<(String, Vec<usize>, CoreRestrictionMode)> {
         if profile.game_core_mode == CoreRestrictionMode::None {
             return None;
+        }
+        if !profile.game_custom_core_indices.is_empty() {
+            let cores = self.sanitize_core_indices(profile.game_custom_core_indices.clone());
+            if !cores.is_empty() {
+                return Some((
+                    format!("Custom: {}", format_core_indices_summary(&cores)),
+                    cores,
+                    profile.game_core_mode,
+                ));
+            }
         }
         let mask_id = profile.game_core_mask_id.as_deref()?;
         if mask_id == MASK_ID_ALL_CORES {
@@ -855,6 +1076,16 @@ impl AllocatorEngine {
     ) -> (Option<String>, Vec<usize>, CoreRestrictionMode) {
         if rule.core_mode == CoreRestrictionMode::None {
             return (None, Vec::new(), CoreRestrictionMode::None);
+        }
+        if !rule.custom_core_indices.is_empty() {
+            let cores = self.sanitize_core_indices(rule.custom_core_indices.clone());
+            if !cores.is_empty() {
+                return (
+                    Some(format!("Custom: {}", format_core_indices_summary(&cores))),
+                    cores,
+                    rule.core_mode,
+                );
+            }
         }
         if let Some(mask_id) = rule.core_mask_id.as_deref() {
             if mask_id == MASK_ID_ALL_CORES {
@@ -889,6 +1120,7 @@ impl AllocatorEngine {
         &mut self,
         rule: &AppBudgetRule,
         safe_pids: &[u32],
+        mask_eligible_pids: &[u32],
         ram_limit_bytes: u64,
         current_ram_bytes: u64,
         current_cpu_pct: f32,
@@ -908,11 +1140,12 @@ impl AllocatorEngine {
         };
         let config_or_pids_changed = self.last_enforced.get(&rule.app_name) != Some(&key);
 
-        // Apply or clear CPU Set / Hard Affinity core mask via the dedicated backend method.
-        if config_or_pids_changed {
+        // Apply or clear CPU Set / Hard Affinity core mask via the dedicated backend method,
+        // skipping any PIDs already governed by an enabled standalone `ProcessCoreRule`.
+        if config_or_pids_changed && !mask_eligible_pids.is_empty() {
             if core_mode != CoreRestrictionMode::None && !core_indices.is_empty() {
                 match self.backend.apply_core_mask(
-                    safe_pids,
+                    mask_eligible_pids,
                     &rule.app_name,
                     core_indices,
                     core_mode,
@@ -927,7 +1160,7 @@ impl AllocatorEngine {
                     }
                 }
             } else {
-                let _ = self.backend.clear_core_mask(safe_pids);
+                let _ = self.backend.clear_core_mask(mask_eligible_pids);
             }
         }
 
@@ -1036,7 +1269,7 @@ impl AllocatorEngine {
             let name = self.active_profile().name.clone();
             self.push_log(
                 LogSeverity::Success,
-                "CoreAlloc",
+                crate::branding::APP_NAME,
                 format!("Enforcement enabled for profile '{}'", name),
             );
             self.tick();
@@ -1046,7 +1279,7 @@ impl AllocatorEngine {
             if self.snapshot.active_game_detected.is_some() {
                 self.user_suppressed_auto_activate = true;
             }
-            self.perform_restore_internal();
+            self.perform_restore_internal(true);
             self.tick();
         }
     }
@@ -1190,12 +1423,14 @@ impl AllocatorEngine {
     }
 
     /// Assigns (or clears) the named `CoreMask` and `CoreRestrictionMode` for the active profile's target game.
+    /// Clears any custom per-core override so the named mask takes effect.
     pub fn assign_game_core_mask(&mut self, mask_id: Option<String>, mode: CoreRestrictionMode) {
         let game_name = self.active_profile().target_game_display_name.clone();
         {
             let profile = self.active_profile_mut();
             profile.game_core_mask_id = mask_id.clone();
             profile.game_core_mode = mode;
+            profile.game_custom_core_indices.clear();
         }
         self.last_game_mask = None;
 
@@ -1227,6 +1462,7 @@ impl AllocatorEngine {
     }
 
     /// Assigns (or clears) the named `CoreMask` and `CoreRestrictionMode` for an existing background app rule.
+    /// Clears any custom per-core override so the named mask takes effect.
     pub fn assign_app_core_mask(
         &mut self,
         exe_name: &str,
@@ -1241,6 +1477,7 @@ impl AllocatorEngine {
             {
                 rule.core_mask_id = mask_id.clone();
                 rule.core_mode = mode;
+                rule.custom_core_indices.clear();
                 if mode == CoreRestrictionMode::None {
                     rule.pin_to_background_cores = false;
                 } else if mask_id.is_some() {
@@ -1262,6 +1499,423 @@ impl AllocatorEngine {
                 ),
             );
         }
+    }
+
+    /// Sets explicit custom logical cores for a managed background app (or target game if `exe` matches it).
+    /// Passing an empty `cores` vec clears the custom override and restores fallback to `core_mask_id`.
+    pub fn set_app_custom_cores(
+        &mut self,
+        exe: &str,
+        cores: Vec<usize>,
+        mode: CoreRestrictionMode,
+    ) {
+        if is_any_anti_cheat_service(exe) {
+            self.push_log(
+                LogSeverity::Warning,
+                exe,
+                "Blocked custom core selection — kernel anti-cheat service is hard-protected"
+                    .to_string(),
+            );
+            return;
+        }
+
+        if self.active_profile().matches_game_name(exe) {
+            self.set_game_custom_cores(cores, mode);
+            return;
+        }
+
+        let clean_cores = self.sanitize_core_indices(cores);
+        let target_norm = normalize_exe_name(exe);
+        let mut updated_name: Option<String> = None;
+        let mut should_clear_running = false;
+
+        for rule in &mut self.active_profile_mut().background_apps {
+            if rule.matches_process_name(exe) || normalize_exe_name(&rule.exe_name) == target_norm {
+                rule.custom_core_indices = clean_cores.clone();
+                rule.core_mode = mode;
+                if mode == CoreRestrictionMode::None {
+                    rule.pin_to_background_cores = false;
+                    should_clear_running = true;
+                } else if !clean_cores.is_empty() {
+                    rule.pin_to_background_cores = true;
+                } else if rule.core_mask_id.is_none() && !rule.pin_to_background_cores {
+                    should_clear_running = true;
+                }
+                updated_name = Some(rule.app_name.clone());
+                break;
+            }
+        }
+
+        if let Some(app_name) = updated_name {
+            self.last_enforced.remove(&app_name);
+            if should_clear_running {
+                let matching_pids: Vec<u32> = self
+                    .snapshot
+                    .processes
+                    .iter()
+                    .filter(|p| {
+                        normalize_exe_name(&p.name) == target_norm
+                            && !is_anti_cheat_service(&p.name)
+                    })
+                    .map(|p| p.pid)
+                    .collect();
+                if !matching_pids.is_empty() {
+                    let _ = self.backend.clear_core_mask(&matching_pids);
+                }
+            }
+            if clean_cores.is_empty() {
+                self.push_log(
+                    LogSeverity::Info,
+                    &app_name,
+                    format!(
+                        "Cleared custom cores (mode: {}, using named mask/default)",
+                        mode.label()
+                    ),
+                );
+            } else {
+                self.push_log(
+                    LogSeverity::Info,
+                    &app_name,
+                    format!(
+                        "Set custom cores {} (mode: {})",
+                        format_core_indices_summary(&clean_cores),
+                        mode.label()
+                    ),
+                );
+            }
+            if self.enforcement_enabled {
+                self.tick();
+            }
+        }
+    }
+
+    /// Sets explicit custom logical cores for the active profile's target game.
+    /// Games only permit `CpuSet` (or `None` to clear); `Affinity` is safely coerced to `CpuSet`.
+    /// Passing an empty `cores` vec clears the custom override and restores fallback to `game_core_mask_id`.
+    pub fn set_game_custom_cores(&mut self, cores: Vec<usize>, mode: CoreRestrictionMode) {
+        let game_exe = self.active_profile().target_game_exe.clone();
+        if is_any_anti_cheat_service(&game_exe) {
+            self.push_log(
+                LogSeverity::Warning,
+                &game_exe,
+                "Blocked custom game cores — target matches kernel anti-cheat service".to_string(),
+            );
+            return;
+        }
+
+        let clean_cores = self.sanitize_core_indices(cores);
+        let effective_mode = match mode {
+            CoreRestrictionMode::Affinity => CoreRestrictionMode::CpuSet,
+            other => other,
+        };
+        let game_name = self.active_profile().target_game_display_name.clone();
+        let should_clear = {
+            let profile = self.active_profile_mut();
+            profile.game_custom_core_indices = clean_cores.clone();
+            profile.game_core_mode = effective_mode;
+            effective_mode == CoreRestrictionMode::None
+                || (clean_cores.is_empty() && profile.game_core_mask_id.is_none())
+        };
+        self.last_game_mask = None;
+
+        if should_clear {
+            let game_pids: Vec<u32> = self
+                .snapshot
+                .processes
+                .iter()
+                .filter(|p| {
+                    self.active_profile().matches_game_name(&p.name)
+                        && !is_anti_cheat_service(&p.name)
+                })
+                .map(|p| p.pid)
+                .collect();
+            if !game_pids.is_empty() {
+                let _ = self.backend.clear_core_mask(&game_pids);
+            }
+        }
+
+        if clean_cores.is_empty() {
+            self.push_log(
+                LogSeverity::Info,
+                &game_name,
+                format!(
+                    "Cleared custom game cores (mode: {}, using named mask)",
+                    effective_mode.label()
+                ),
+            );
+        } else {
+            self.push_log(
+                LogSeverity::Info,
+                &game_name,
+                format!(
+                    "Set custom game cores {} (mode: {})",
+                    format_core_indices_summary(&clean_cores),
+                    effective_mode.label()
+                ),
+            );
+        }
+
+        if self.enforcement_enabled {
+            self.tick();
+        }
+    }
+
+    /// Returns all persistent CPU Set Setter-style per-executable core rules.
+    pub fn process_core_rules(&self) -> &[ProcessCoreRule] {
+        &self.process_core_rules
+    }
+
+    /// Creates or updates a persistent `ProcessCoreRule` (matched case-insensitively by `exe_name`).
+    /// Hard-blocks anti-cheat services; coerces game processes to `CpuSet` mode.
+    /// Immediately applies (or clears when disabled) on currently running matching PIDs.
+    pub fn upsert_process_core_rule(&mut self, mut rule: ProcessCoreRule) {
+        rule.exe_name = rule.exe_name.trim().to_string();
+        if rule.exe_name.is_empty() {
+            return;
+        }
+        if is_any_anti_cheat_service(&rule.exe_name) {
+            self.push_log(
+                LogSeverity::Warning,
+                &rule.exe_name,
+                "Blocked process core rule — kernel anti-cheat service is hard-protected"
+                    .to_string(),
+            );
+            return;
+        }
+
+        rule.core_indices = self.sanitize_core_indices(rule.core_indices);
+
+        let is_game_rule = self.active_profile().matches_game_name(&rule.exe_name)
+            || is_anti_cheat_protected_process(&rule.exe_name);
+        if is_game_rule && rule.mode == CoreRestrictionMode::Affinity {
+            rule.mode = CoreRestrictionMode::CpuSet;
+        }
+
+        let target_norm = normalize_exe_name(&rule.exe_name);
+        let summary = format_core_indices_summary(&rule.core_indices);
+        let log_exe = rule.exe_name.clone();
+        let rule_enabled = rule.enabled;
+        let rule_mode = rule.mode;
+        let rule_has_cores = !rule.core_indices.is_empty();
+
+        if let Some(existing) = self
+            .process_core_rules
+            .iter_mut()
+            .find(|r| normalize_exe_name(&r.exe_name) == target_norm)
+        {
+            *existing = rule;
+        } else {
+            self.process_core_rules.push(rule);
+        }
+
+        // Invalidate per-PID tracking for any running PIDs matching this rule.
+        let matching_pids: Vec<u32> = self
+            .snapshot
+            .processes
+            .iter()
+            .filter(|p| {
+                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
+            })
+            .map(|p| p.pid)
+            .collect();
+        for &pid in &matching_pids {
+            self.applied_process_rule_pids.remove(&pid);
+        }
+
+        if !rule_enabled || rule_mode == CoreRestrictionMode::None || !rule_has_cores {
+            if !matching_pids.is_empty() {
+                let _ = self.backend.clear_core_mask(&matching_pids);
+            }
+            self.push_log(
+                LogSeverity::Info,
+                &log_exe,
+                format!(
+                    "Saved process core rule ({}, {}, {})",
+                    summary,
+                    rule_mode.label(),
+                    if rule_enabled { "enabled" } else { "disabled" }
+                ),
+            );
+        } else {
+            self.push_log(
+                LogSeverity::Success,
+                &log_exe,
+                format!(
+                    "Saved process core rule: {} ({})",
+                    summary,
+                    rule_mode.label()
+                ),
+            );
+            let processes = self.snapshot.processes.clone();
+            let profile = self.active_profile().clone();
+            let _ = self.apply_process_core_rules(&processes, &profile);
+        }
+    }
+
+    /// Removes a persistent `ProcessCoreRule` matching `exe` and clears masks on its running PIDs.
+    pub fn remove_process_core_rule(&mut self, exe: &str) {
+        let target_norm = normalize_exe_name(exe);
+        if target_norm.is_empty() {
+            return;
+        }
+        let before = self.process_core_rules.len();
+        self.process_core_rules.retain(|r| {
+            normalize_exe_name(&r.exe_name) != target_norm && !r.matches_process_name(exe)
+        });
+
+        let matching_pids: Vec<u32> = self
+            .snapshot
+            .processes
+            .iter()
+            .filter(|p| {
+                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
+            })
+            .map(|p| p.pid)
+            .collect();
+        for &pid in &matching_pids {
+            self.applied_process_rule_pids.remove(&pid);
+        }
+        if !matching_pids.is_empty() {
+            let _ = self.backend.clear_core_mask(&matching_pids);
+        }
+        if self.process_core_rules.len() != before {
+            self.push_log(
+                LogSeverity::Info,
+                exe,
+                format!("Removed persistent process core rule for '{}'", exe),
+            );
+        }
+    }
+
+    /// Returns the effective logical core indices currently configured for `exe`, if any.
+    /// Precedence: enabled `ProcessCoreRule` -> active profile target game -> active profile background rule.
+    /// Returns `None` for unrestricted processes or hard-blocked anti-cheat services.
+    pub fn effective_core_indices_for(&self, exe: &str) -> Option<Vec<usize>> {
+        if is_anti_cheat_service(exe) {
+            return None;
+        }
+
+        if let Some((_, cores, _)) = self.find_enabled_process_rule(exe) {
+            return Some(cores);
+        }
+
+        let profile = self.active_profile();
+        if profile.matches_game_name(exe) {
+            return self
+                .resolve_game_core_mask(profile)
+                .map(|(_, cores, _)| cores);
+        }
+
+        let target_norm = normalize_exe_name(exe);
+        for rule in &profile.background_apps {
+            if !rule.enabled {
+                continue;
+            }
+            if rule.matches_process_name(exe) || normalize_exe_name(&rule.exe_name) == target_norm {
+                let (_, cores, mode) = self.resolve_rule_core_mask(rule);
+                if mode != CoreRestrictionMode::None && !cores.is_empty() {
+                    return Some(cores);
+                }
+                return None;
+            }
+        }
+
+        None
+    }
+
+    /// Immediately applies `cores` with `mode` to currently running PIDs matching `exe`
+    /// (one-shot apply without creating a persistent `ProcessCoreRule`).
+    /// Hard-blocks anti-cheat services; games only permit `CpuSet` mode.
+    pub fn apply_process_cores_now(
+        &mut self,
+        exe: &str,
+        cores: Vec<usize>,
+        mode: CoreRestrictionMode,
+    ) -> Result<String, String> {
+        if is_any_anti_cheat_service(exe) {
+            let msg = format!(
+                "Blocked core assignment for '{}' — kernel anti-cheat service is hard-protected",
+                exe
+            );
+            self.push_log(LogSeverity::Warning, exe, msg.clone());
+            return Err(msg);
+        }
+
+        if mode == CoreRestrictionMode::None {
+            return self.clear_process_cores_now(exe);
+        }
+
+        let clean_cores = self.sanitize_core_indices(cores);
+        if clean_cores.is_empty() {
+            return Err("Select at least one logical CPU core to apply".to_string());
+        }
+
+        let target_norm = normalize_exe_name(exe);
+        let matching_procs: Vec<ProcessInfo> = self
+            .snapshot
+            .processes
+            .iter()
+            .filter(|p| {
+                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
+            })
+            .cloned()
+            .collect();
+        if matching_procs.is_empty() {
+            return Err(format!("No running processes found matching '{}'", exe));
+        }
+
+        let is_game = self.active_profile().matches_game_name(exe)
+            || is_anti_cheat_protected_process(exe)
+            || matching_procs
+                .iter()
+                .any(|p| p.is_anti_cheat_protected || is_anti_cheat_protected_process(&p.name));
+        let effective_mode = if is_game {
+            CoreRestrictionMode::CpuSet
+        } else {
+            mode
+        };
+        let pids: Vec<u32> = matching_procs.iter().map(|p| p.pid).collect();
+        let res = self
+            .backend
+            .apply_core_mask(&pids, exe, &clean_cores, effective_mode, is_game);
+        match &res {
+            Ok(msg) => {
+                self.dirty_needs_restore = true;
+                self.push_log(LogSeverity::Success, exe, msg.clone());
+            }
+            Err(err) => {
+                self.push_log(LogSeverity::Warning, exe, err.clone());
+            }
+        }
+        res
+    }
+
+    /// Immediately clears CPU Set and Hard Affinity restrictions on currently running PIDs matching `exe`.
+    pub fn clear_process_cores_now(&mut self, exe: &str) -> Result<String, String> {
+        if is_any_anti_cheat_service(exe) {
+            return Err(format!(
+                "Blocked — '{}' is a hard-protected kernel anti-cheat service",
+                exe
+            ));
+        }
+        let target_norm = normalize_exe_name(exe);
+        let pids: Vec<u32> = self
+            .snapshot
+            .processes
+            .iter()
+            .filter(|p| {
+                normalize_exe_name(&p.name) == target_norm && !is_anti_cheat_service(&p.name)
+            })
+            .map(|p| p.pid)
+            .collect();
+        if pids.is_empty() {
+            return Ok(format!("No running processes found matching '{}'", exe));
+        }
+        let res = self.backend.clear_core_mask(&pids);
+        if let Ok(msg) = &res {
+            self.push_log(LogSeverity::Info, exe, msg.clone());
+        }
+        res
     }
 
     /// CPU Set Setter-style one-click core mask assignment for ANY running process.
@@ -1307,6 +1961,7 @@ impl AllocatorEngine {
                 let rule = &mut self.active_profile_mut().background_apps[idx];
                 rule.core_mask_id = mask_id.clone();
                 rule.core_mode = mode;
+                rule.custom_core_indices.clear();
                 rule.pin_to_background_cores = !clear_requested;
                 rule.app_name.clone()
             };
@@ -1332,6 +1987,7 @@ impl AllocatorEngine {
                     trim_working_set: false,
                     core_mask_id: mask_id.clone(),
                     core_mode: mode,
+                    custom_core_indices: Vec::new(),
                 });
             self.push_log(
                 LogSeverity::Success,
@@ -1463,7 +2119,7 @@ impl AllocatorEngine {
         }
         let was_enabled = self.enforcement_enabled;
         if was_enabled {
-            self.perform_restore_internal();
+            self.perform_restore_internal(true);
         }
         self.active_profile_index = index;
         self.user_suppressed_auto_activate = false;
@@ -1514,7 +2170,7 @@ impl AllocatorEngine {
     /// Restores the built-in default presets.
     pub fn reset_presets(&mut self) {
         if self.enforcement_enabled {
-            self.perform_restore_internal();
+            self.perform_restore_internal(true);
         }
         self.profiles = ResourceProfile::builtin_presets();
         self.active_profile_index = 0;
@@ -1525,12 +2181,12 @@ impl AllocatorEngine {
         );
     }
 
-    /// Persists all profiles, custom core masks, and settings to the default OS config directory.
+    /// Persists all profiles, custom core masks, process core rules, and settings to the default OS config directory.
     pub fn save_profiles(&mut self) -> Result<PathBuf, String> {
         self.save_all()
     }
 
-    /// Persists profiles, custom core masks, and application settings to disk.
+    /// Persists profiles, custom core masks, process core rules, and application settings to disk.
     pub fn save_all(&mut self) -> Result<PathBuf, String> {
         let custom_masks: Vec<CoreMask> = self
             .core_masks
@@ -1543,6 +2199,7 @@ impl AllocatorEngine {
             active_profile_index: self.active_profile_index,
             profiles: self.profiles.clone(),
             core_masks: custom_masks.clone(),
+            process_core_rules: self.process_core_rules.clone(),
             settings: self.settings.clone(),
         };
         let path = save_default_store(&store)?;
@@ -1550,9 +2207,10 @@ impl AllocatorEngine {
             LogSeverity::Success,
             "Storage",
             format!(
-                "Saved {} profile(s), {} custom mask(s), and settings to {}",
+                "Saved {} profile(s), {} custom mask(s), {} process rule(s), and settings to {}",
                 self.profiles.len(),
                 custom_masks.len(),
+                self.process_core_rules.len(),
                 path.display()
             ),
         );
@@ -1597,7 +2255,7 @@ impl AllocatorEngine {
         if self.snapshot.active_game_detected.is_some() {
             self.user_suppressed_auto_activate = true;
         }
-        self.perform_restore_internal();
+        self.perform_restore_internal(false);
         self.tick();
     }
 
@@ -1608,14 +2266,17 @@ impl AllocatorEngine {
         if self.settings.clear_masks_on_exit
             && (self.dirty_needs_restore || self.high_performance_power_active)
         {
-            self.perform_restore_internal();
+            self.perform_restore_internal(true);
         }
     }
 
-    fn perform_restore_internal(&mut self) {
+    fn perform_restore_internal(&mut self, clear_process_rule_tracking: bool) {
         let summary = self.backend.restore_all();
         self.last_enforced.clear();
         self.last_game_mask = None;
+        if clear_process_rule_tracking {
+            self.applied_process_rule_pids.clear();
+        }
         self.boosted_game_pids.clear();
         self.high_performance_power_active = false;
         self.dirty_needs_restore = false;
@@ -1910,6 +2571,7 @@ mod tests {
 
     struct CoreMaskCall {
         pids: Vec<u32>,
+        core_indices: Vec<usize>,
         mode: CoreRestrictionMode,
         is_game_process: bool,
     }
@@ -1922,22 +2584,23 @@ mod tests {
         restore_calls: usize,
         power_states: Vec<bool>,
         startup_enabled: bool,
+        processes: Vec<ProcessInfo>,
     }
 
     struct SpyBackend {
         state: Arc<Mutex<SpyState>>,
-        processes: Vec<ProcessInfo>,
         topology: CpuTopology,
     }
 
     impl PlatformBackend for SpyBackend {
         fn snapshot(&mut self) -> SystemSnapshot {
+            let processes = self.state.lock().unwrap().processes.clone();
             SystemSnapshot {
                 total_ram_bytes: 16 * GIB,
                 used_ram_bytes: 8 * GIB,
                 total_cpu_pct: 40.0,
                 logical_cores: self.topology.logical_count,
-                processes: self.processes.clone(),
+                processes,
                 active_game_detected: None,
                 is_elevated: true,
                 os_name: "SpyOS".to_string(),
@@ -1976,7 +2639,7 @@ mod tests {
             &mut self,
             pids: &[u32],
             app_name: &str,
-            _core_indices: &[usize],
+            core_indices: &[usize],
             mode: CoreRestrictionMode,
             is_game_process: bool,
         ) -> Result<String, String> {
@@ -1986,6 +2649,7 @@ mod tests {
                 .core_masked_calls
                 .push(CoreMaskCall {
                     pids: pids.to_vec(),
+                    core_indices: core_indices.to_vec(),
                     mode,
                     is_game_process,
                 });
@@ -2038,9 +2702,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn engine_never_touches_vanguard_or_eac_services_even_if_configured_in_rules() {
-        let spy_state = Arc::new(Mutex::new(SpyState {
+    fn new_spy_state(processes: Vec<ProcessInfo>) -> Arc<Mutex<SpyState>> {
+        Arc::new(Mutex::new(SpyState {
             budgeted_pids: Vec::new(),
             core_masked_calls: Vec::new(),
             cleared_mask_pids: Vec::new(),
@@ -2048,8 +2711,12 @@ mod tests {
             restore_calls: 0,
             power_states: Vec::new(),
             startup_enabled: false,
-        }));
+            processes,
+        }))
+    }
 
+    #[test]
+    fn engine_never_touches_vanguard_or_eac_services_even_if_configured_in_rules() {
         let processes = vec![
             ProcessInfo {
                 pid: 100,
@@ -2084,6 +2751,7 @@ mod tests {
                 access_denied: false,
             },
         ];
+        let spy_state = new_spy_state(processes);
 
         let mut profile = ResourceProfile::builtin_presets().remove(0);
         profile.anti_cheat_safe_mode = false;
@@ -2099,11 +2767,11 @@ mod tests {
             trim_working_set: true,
             core_mask_id: Some(MASK_ID_BG_CORES.to_string()),
             core_mode: CoreRestrictionMode::CpuSet,
+            custom_core_indices: Vec::new(),
         });
 
         let backend = Box::new(SpyBackend {
             state: Arc::clone(&spy_state),
-            processes,
             topology: CpuTopology::flat_fallback(8, "SpyCPU".to_string()),
         });
 
@@ -2112,12 +2780,30 @@ mod tests {
             engine.tick();
             assert!(engine.is_enforcement_enabled());
 
-            // Also attempt quick-assign on vgc.exe — MUST be hard-blocked!
+            // Also attempt quick-assign, custom cores, and persistent process rule on vgc.exe — MUST all be hard-blocked!
             engine.apply_quick_process_mask(
                 "vgc.exe",
                 Some(MASK_ID_BG_CORES.to_string()),
                 CoreRestrictionMode::CpuSet,
             );
+            engine.set_app_custom_cores("vgc.exe", vec![6, 7], CoreRestrictionMode::CpuSet);
+            engine.upsert_process_core_rule(ProcessCoreRule {
+                exe_name: "vgc.exe".to_string(),
+                core_indices: vec![6, 7],
+                mode: CoreRestrictionMode::CpuSet,
+                enabled: true,
+            });
+            engine.upsert_process_core_rule(ProcessCoreRule {
+                exe_name: "EasyAntiCheat_EOS.exe".to_string(),
+                core_indices: vec![6, 7],
+                mode: CoreRestrictionMode::Affinity,
+                enabled: true,
+            });
+            assert!(engine.process_core_rules().is_empty());
+            assert_eq!(engine.effective_core_indices_for("vgc.exe"), None);
+            assert!(engine
+                .apply_process_cores_now("vgc.exe", vec![6, 7], CoreRestrictionMode::CpuSet)
+                .is_err());
 
             let st = spy_state.lock().unwrap();
             assert_eq!(st.budgeted_pids, vec![200]); // ONLY Spotify budgeted!
@@ -2141,6 +2827,253 @@ mod tests {
 
         let st = spy_state.lock().unwrap();
         assert_eq!(st.restore_calls, 1, "Drop must call restore_all()");
+    }
+
+    #[test]
+    fn custom_cores_override_named_masks_and_empty_falls_back() {
+        let processes = vec![
+            ProcessInfo {
+                pid: 100,
+                name: "VALORANT-Win64-Shipping.exe".to_string(),
+                ram_bytes: 4 * GIB,
+                cpu_pct: 35.0,
+                is_anti_cheat_protected: true,
+                access_denied: false,
+            },
+            ProcessInfo {
+                pid: 200,
+                name: "Spotify.exe".to_string(),
+                ram_bytes: 2 * GIB,
+                cpu_pct: 12.0,
+                is_anti_cheat_protected: false,
+                access_denied: false,
+            },
+        ];
+        let spy_state = new_spy_state(processes);
+        let backend = Box::new(SpyBackend {
+            state: Arc::clone(&spy_state),
+            topology: CpuTopology::flat_fallback(16, "Spy16T".to_string()),
+        });
+
+        let mut engine = AllocatorEngine::with_backend(backend, ResourceProfile::builtin_presets());
+        engine.tick();
+        assert!(engine.is_enforcement_enabled());
+
+        // Initially falls back to built-in masks (Game: 0..12, Spotify: 12..16).
+        assert_eq!(
+            engine.effective_core_indices_for("VALORANT-Win64-Shipping.exe"),
+            Some((0..12).collect())
+        );
+        assert_eq!(
+            engine.effective_core_indices_for("Spotify.exe"),
+            Some(vec![12, 13, 14, 15])
+        );
+
+        // Set custom cores on game (passing Affinity MUST be coerced to CpuSet for game safety!)
+        engine.set_game_custom_cores(vec![5, 2, 0, 2, 99], CoreRestrictionMode::Affinity);
+        assert_eq!(
+            engine.active_profile().game_custom_core_indices,
+            vec![0, 2, 5]
+        );
+        assert_eq!(
+            engine.active_profile().game_core_mode,
+            CoreRestrictionMode::CpuSet
+        );
+        assert_eq!(
+            engine.effective_core_indices_for("VALORANT-Win64-Shipping.exe"),
+            Some(vec![0, 2, 5])
+        );
+
+        // Set custom cores on Spotify overriding named mask/background split.
+        engine.set_app_custom_cores(
+            "Spotify.exe",
+            vec![15, 13, 13, 99],
+            CoreRestrictionMode::Affinity,
+        );
+        assert_eq!(
+            engine.effective_core_indices_for("Spotify.exe"),
+            Some(vec![13, 15])
+        );
+
+        {
+            let st = spy_state.lock().unwrap();
+            assert!(st.core_masked_calls.iter().any(|c| {
+                c.pids == vec![100]
+                    && c.core_indices == vec![0, 2, 5]
+                    && c.mode == CoreRestrictionMode::CpuSet
+                    && c.is_game_process
+            }));
+            assert!(st.core_masked_calls.iter().any(|c| {
+                c.pids == vec![200]
+                    && c.core_indices == vec![13, 15]
+                    && c.mode == CoreRestrictionMode::Affinity
+                    && !c.is_game_process
+            }));
+        }
+
+        // Clearing custom cores (empty vec) restores fallback to named mask / default partition.
+        engine.set_app_custom_cores("Spotify.exe", Vec::new(), CoreRestrictionMode::CpuSet);
+        assert_eq!(
+            engine.effective_core_indices_for("Spotify.exe"),
+            Some(vec![12, 13, 14, 15])
+        );
+        engine.set_game_custom_cores(Vec::new(), CoreRestrictionMode::CpuSet);
+        assert_eq!(
+            engine.effective_core_indices_for("VALORANT-Win64-Shipping.exe"),
+            Some((0..12).collect())
+        );
+    }
+
+    #[test]
+    fn process_core_rules_apply_once_per_new_pid_even_when_enforcement_off() {
+        let initial_procs = vec![
+            ProcessInfo {
+                pid: 301,
+                name: "obs64.exe".to_string(),
+                ram_bytes: 512 * MIB,
+                cpu_pct: 8.0,
+                is_anti_cheat_protected: false,
+                access_denied: false,
+            },
+            ProcessInfo {
+                pid: 401,
+                name: "VALORANT-Win64-Shipping.exe".to_string(),
+                ram_bytes: 3 * GIB,
+                cpu_pct: 30.0,
+                is_anti_cheat_protected: true,
+                access_denied: false,
+            },
+        ];
+        let spy_state = new_spy_state(initial_procs);
+        let backend = Box::new(SpyBackend {
+            state: Arc::clone(&spy_state),
+            topology: CpuTopology::flat_fallback(16, "Spy16T".to_string()),
+        });
+
+        let mut profile = ResourceProfile::builtin_presets().remove(0);
+        profile.auto_activate_on_game = false; // Keep budget enforcement OFF!
+
+        let mut engine = AllocatorEngine::with_backend(backend, vec![profile]);
+        assert!(!engine.is_enforcement_enabled());
+
+        // Add persistent rules for obs64.exe and Valorant (even passing Affinity for Valorant -> forced CpuSet).
+        engine.upsert_process_core_rule(ProcessCoreRule {
+            exe_name: "obs64.exe".to_string(),
+            core_indices: vec![14, 12, 13, 14],
+            mode: CoreRestrictionMode::Affinity,
+            enabled: true,
+        });
+        engine.upsert_process_core_rule(ProcessCoreRule {
+            exe_name: "VALORANT-Win64-Shipping.exe".to_string(),
+            core_indices: vec![0, 1, 2, 3, 4, 5],
+            mode: CoreRestrictionMode::Affinity,
+            enabled: true,
+        });
+
+        assert_eq!(engine.process_core_rules().len(), 2);
+        assert_eq!(
+            engine.effective_core_indices_for("obs64.exe"),
+            Some(vec![12, 13, 14])
+        );
+        assert_eq!(
+            engine.effective_core_indices_for("VALORANT-Win64-Shipping.exe"),
+            Some(vec![0, 1, 2, 3, 4, 5])
+        );
+        assert_eq!(
+            engine.process_core_rules()[1].mode,
+            CoreRestrictionMode::CpuSet
+        );
+
+        // First tick applies each rule ONCE to PID 301 and PID 401.
+        engine.tick();
+        assert!(!engine.is_enforcement_enabled());
+        // Additional ticks with the same PIDs MUST NOT re-apply!
+        engine.tick();
+        engine.tick();
+        engine.tick();
+
+        {
+            let st = spy_state.lock().unwrap();
+            let obs_calls: Vec<&CoreMaskCall> = st
+                .core_masked_calls
+                .iter()
+                .filter(|c| c.pids == vec![301])
+                .collect();
+            assert_eq!(
+                obs_calls.len(),
+                1,
+                "obs64 PID 301 should be masked exactly once across repeated ticks"
+            );
+            assert_eq!(obs_calls[0].core_indices, vec![12, 13, 14]);
+            assert_eq!(obs_calls[0].mode, CoreRestrictionMode::Affinity);
+            assert!(!obs_calls[0].is_game_process);
+
+            let game_calls: Vec<&CoreMaskCall> = st
+                .core_masked_calls
+                .iter()
+                .filter(|c| c.pids == vec![401])
+                .collect();
+            assert_eq!(
+                game_calls.len(),
+                1,
+                "Valorant PID 401 should be masked exactly once across repeated ticks"
+            );
+            assert_eq!(game_calls[0].core_indices, vec![0, 1, 2, 3, 4, 5]);
+            assert_eq!(game_calls[0].mode, CoreRestrictionMode::CpuSet);
+            assert!(game_calls[0].is_game_process);
+        }
+
+        // Now a NEW PID 302 of obs64.exe launches -> MUST apply once to PID 302 only!
+        spy_state.lock().unwrap().processes.push(ProcessInfo {
+            pid: 302,
+            name: "obs64.exe".to_string(),
+            ram_bytes: 256 * MIB,
+            cpu_pct: 4.0,
+            is_anti_cheat_protected: false,
+            access_denied: false,
+        });
+        engine.tick();
+        engine.tick();
+
+        {
+            let st = spy_state.lock().unwrap();
+            let pid301_count = st
+                .core_masked_calls
+                .iter()
+                .filter(|c| c.pids == vec![301])
+                .count();
+            let pid302_count = st
+                .core_masked_calls
+                .iter()
+                .filter(|c| c.pids == vec![302])
+                .count();
+            assert_eq!(pid301_count, 1);
+            assert_eq!(
+                pid302_count, 1,
+                "newly launched PID 302 must receive rule exactly once"
+            );
+        }
+
+        // Removing the obs64 rule clears running PIDs 301 and 302.
+        engine.remove_process_core_rule("obs64.exe");
+        assert_eq!(engine.process_core_rules().len(), 1);
+        assert_eq!(engine.effective_core_indices_for("obs64.exe"), None);
+        {
+            let st = spy_state.lock().unwrap();
+            assert!(st.cleared_mask_pids.contains(&301));
+            assert!(st.cleared_mask_pids.contains(&302));
+        }
+    }
+
+    #[test]
+    fn format_core_indices_summary_compacts_ranges() {
+        assert_eq!(format_core_indices_summary(&[]), "None");
+        assert_eq!(format_core_indices_summary(&[4]), "C4");
+        assert_eq!(
+            format_core_indices_summary(&[8, 0, 1, 2, 3, 4, 5, 2]),
+            "C0-C5, C8"
+        );
+        assert_eq!(format_core_indices_summary(&[0, 2, 4, 6]), "C0, C2, C4, C6");
     }
 
     #[test]
@@ -2215,25 +3148,16 @@ mod tests {
 
     #[test]
     fn settings_sync_startup_and_honor_clear_masks_on_exit() {
-        let spy_state = Arc::new(Mutex::new(SpyState {
-            budgeted_pids: Vec::new(),
-            core_masked_calls: Vec::new(),
-            cleared_mask_pids: Vec::new(),
-            boosted_pids: Vec::new(),
-            restore_calls: 0,
-            power_states: Vec::new(),
-            startup_enabled: false,
-        }));
+        let spy_state = new_spy_state(vec![ProcessInfo {
+            pid: 200,
+            name: "Spotify.exe".to_string(),
+            ram_bytes: 2 * GIB,
+            cpu_pct: 10.0,
+            is_anti_cheat_protected: false,
+            access_denied: false,
+        }]);
         let backend = Box::new(SpyBackend {
             state: Arc::clone(&spy_state),
-            processes: vec![ProcessInfo {
-                pid: 200,
-                name: "Spotify.exe".to_string(),
-                ram_bytes: 2 * GIB,
-                cpu_pct: 10.0,
-                is_anti_cheat_protected: false,
-                access_denied: false,
-            }],
             topology: CpuTopology::flat_fallback(8, "SpyCPU".to_string()),
         });
 

@@ -11,6 +11,7 @@ use std::time::Duration;
 use eframe::egui::{self, RichText, Rounding, Stroke, Vec2};
 
 use crate::allocator::AllocatorEngine;
+use crate::branding;
 use crate::platform::tray::TrayHandle;
 use crate::platform::{TrayCommand, TrayStatusUpdate};
 
@@ -22,7 +23,7 @@ enum ActiveTab {
 }
 
 /// Main native desktop application implementing `eframe::App`.
-pub struct CoreAllocApp {
+pub struct SystemBudgeterApp {
     engine: Arc<Mutex<AllocatorEngine>>,
     tray_rx: Receiver<TrayCommand>,
     tray_handle: TrayHandle,
@@ -38,7 +39,7 @@ pub struct CoreAllocApp {
     last_tray_status: Option<TrayStatusUpdate>,
 }
 
-impl CoreAllocApp {
+impl SystemBudgeterApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         engine: Arc<Mutex<AllocatorEngine>>,
@@ -97,7 +98,7 @@ impl CoreAllocApp {
     }
 }
 
-impl eframe::App for CoreAllocApp {
+impl eframe::App for SystemBudgeterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 1. Honor --minimized / start_minimized on the first rendered frame
         if self.start_minimized && !self.did_initial_hide {
@@ -172,7 +173,7 @@ impl eframe::App for CoreAllocApp {
             };
 
             // Top Status Bar
-            egui::TopBottomPanel::top("corealloc_top_bar")
+            egui::TopBottomPanel::top("sysbudget_top_bar")
                 .frame(
                     egui::Frame::none()
                         .fill(theme::BG_SURFACE)
@@ -186,7 +187,7 @@ impl eframe::App for CoreAllocApp {
                 });
 
             // Sleek 3-Tab Navigation Sub-Bar
-            egui::TopBottomPanel::top("corealloc_nav_bar")
+            egui::TopBottomPanel::top("sysbudget_nav_bar")
                 .frame(
                     egui::Frame::none()
                         .fill(theme::BG_BASE)
@@ -195,7 +196,7 @@ impl eframe::App for CoreAllocApp {
                 )
                 .show(ctx, |ui| {
                     let log_count = engine.logs().len();
-                    let mask_count = engine.core_masks().len();
+                    let rule_count = engine.process_core_rules().len();
                     let backend_name = engine.backend_name();
                     let is_demo = engine.snapshot().is_demo_mode;
 
@@ -208,9 +209,14 @@ impl eframe::App for CoreAllocApp {
                             self.active_tab == ActiveTab::Dashboard,
                             || self.active_tab = ActiveTab::Dashboard,
                         );
+                        let cores_tab_label = if rule_count > 0 {
+                            format!("CPU Cores ({} rules)", rule_count)
+                        } else {
+                            "CPU Cores".to_string()
+                        };
                         nav_tab_button(
                             ui,
-                            &format!("CPU Cores & Masks ({})", mask_count),
+                            &cores_tab_label,
                             self.active_tab == ActiveTab::CpuCores,
                             || self.active_tab = ActiveTab::CpuCores,
                         );
@@ -241,7 +247,7 @@ impl eframe::App for CoreAllocApp {
                 });
 
             // Bottom Safety Footer
-            egui::TopBottomPanel::bottom("corealloc_footer")
+            egui::TopBottomPanel::bottom("sysbudget_footer")
                 .frame(
                     egui::Frame::none()
                         .fill(theme::BG_SURFACE)
@@ -351,18 +357,16 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) -> boo
 
         // App Title Mark
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (mark_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 22.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(mark_rect, Rounding::same(2.0), theme::ACCENT_GAME);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            widgets::draw_brand_logo(ui, 26.0);
             ui.label(
-                RichText::new("COREALLOC")
+                RichText::new(branding::APP_UPPER)
                     .size(18.0)
                     .strong()
                     .color(theme::TEXT_PRIMARY),
             );
             ui.label(
-                RichText::new("v2")
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                     .monospace()
                     .size(11.0)
                     .strong()
@@ -424,7 +428,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) -> boo
                 ui,
                 "STANDARD USER",
                 theme::ACCENT_AMBER,
-                Some("Not elevated. Right-click CoreAlloc.exe -> Run as Administrator for full Job Object CPU caps and Power Plan control."),
+                Some("Not elevated. Right-click SystemBudgeter.exe -> Run as Administrator for full Job Object CPU caps and Power Plan control."),
             );
         }
 
@@ -443,7 +447,7 @@ fn render_top_status_bar(ui: &mut egui::Ui, engine: &mut AllocatorEngine) -> boo
             if ui
                 .add(tray_btn)
                 .on_hover_text(
-                    "Hide CoreAlloc to the System Tray — background watchdog stays active with near-0% GUI CPU overhead.",
+                    "Hide System Budgeter to the System Tray — background watchdog stays active with near-0% GUI CPU overhead.",
                 )
                 .clicked()
             {
@@ -523,16 +527,23 @@ fn nav_tab_button(ui: &mut egui::Ui, label: &str, selected: bool, on_click: impl
     }
 }
 
-/// Launches the native `eframe` desktop GUI window for CoreAlloc with System Tray integration.
+/// Launches the native `eframe` desktop GUI window for System Budgeter with System Tray integration.
 pub fn run_app(
     engine: Arc<Mutex<AllocatorEngine>>,
     tray_rx: Receiver<TrayCommand>,
     tray_handle: TrayHandle,
     start_minimized: bool,
 ) -> eframe::Result<()> {
+    let window_icon = Arc::new(egui::IconData {
+        rgba: branding::logo_rgba(64),
+        width: 64,
+        height: 64,
+    });
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("CoreAlloc — CPU Set & Resource Budgeter")
+            .with_title(branding::APP_NAME)
+            .with_icon(window_icon)
             .with_inner_size([1200.0, 820.0])
             .with_min_inner_size([920.0, 620.0])
             .with_visible(!start_minimized),
@@ -540,10 +551,10 @@ pub fn run_app(
     };
 
     eframe::run_native(
-        "CoreAlloc",
+        branding::APP_NAME,
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(CoreAllocApp::new(
+            Ok(Box::new(SystemBudgeterApp::new(
                 cc,
                 engine,
                 tray_rx,

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="System Budgeter Logo">
+  <!-- Rounded dark obsidian tile with crisp slate border -->
+  <rect x="14" y="14" width="228" height="228" rx="48" ry="48" fill="#111622" stroke="#2D3748" stroke-width="8" />
+
+  <!-- Subtle recessed budget meter tracks -->
+  <rect x="38" y="50" width="180" height="36" rx="18" ry="18" fill="#1C2538" />
+  <rect x="38" y="110" width="180" height="36" rx="18" ry="18" fill="#1C2538" />
+  <rect x="38" y="170" width="180" height="36" rx="18" ry="18" fill="#1C2538" />
+
+  <!-- Top bar (~72%): Primary game budget (Valorant crimson) + cyan tactical indicator -->
+  <rect x="38" y="50" width="130" height="36" rx="18" ry="18" fill="#FF4655" />
+  <circle cx="200" cy="68" r="16" fill="#38BDF8" />
+
+  <!-- Middle bar (~49%): Media / Spotify budget (Emerald) -->
+  <rect x="38" y="110" width="88" height="36" rx="18" ry="18" fill="#1DB954" />
+
+  <!-- Bottom bar (40%): Comms / Discord budget (Blurple) -->
+  <rect x="38" y="170" width="72" height="36" rx="18" ry="18" fill="#5865F2" />
+</svg>

@@ -1,3 +1,4 @@
+use crate::branding::APP_NAME;
 use crate::platform::TrayStatusUpdate;
 
 /// Formats the system tray tooltip text shown on hover (max 127 UTF-16 code units on Windows).
@@ -9,11 +10,11 @@ pub fn format_tray_tooltip(status: &TrayStatusUpdate) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            format!("CoreAlloc — Active ({})", game)
+            format!("{} — Active ({})", APP_NAME, game)
         } else if !status.profile_name.trim().is_empty() {
-            format!("CoreAlloc — Active ({})", status.profile_name.trim())
+            format!("{} — Active ({})", APP_NAME, status.profile_name.trim())
         } else {
-            "CoreAlloc — Active".to_string()
+            format!("{} — Active", APP_NAME)
         }
     } else if let Some(game) = status
         .active_game
@@ -21,9 +22,9 @@ pub fn format_tray_tooltip(status: &TrayStatusUpdate) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        format!("CoreAlloc — Standby ({} detected)", game)
+        format!("{} — Standby ({} detected)", APP_NAME, game)
     } else {
-        "CoreAlloc — Idle (Background)".to_string()
+        format!("{} — Idle (Background)", APP_NAME)
     };
 
     // Keep safely within Win32 NOTIFYICONDATAW::szTip (128 UTF-16 units including null terminator).
@@ -33,66 +34,6 @@ pub fn format_tray_tooltip(status: &TrayStatusUpdate) -> String {
     } else {
         raw
     }
-}
-
-/// Generates a 32x32 BGRA32 pixel buffer for CoreAlloc's crisp tactical obsidian & crimson icon.
-/// Used on Windows to construct an in-memory `HICON` via `CreateIconIndirect` with zero external files.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn render_tray_icon_bgra32() -> Vec<u8> {
-    const SIZE: i32 = 32;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-
-            // Signed distance to a rounded square badge (radius 6px, inset 1px).
-            let cx = x as f32 - 15.5;
-            let cy = y as f32 - 15.5;
-            let half = 14.5;
-            let corner_r = 5.5;
-            let qx = cx.abs() - (half - corner_r);
-            let qy = cy.abs() - (half - corner_r);
-            let dist_rect = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner_r;
-
-            if dist_rect > 0.6 {
-                // Fully transparent outside badge.
-                continue;
-            }
-
-            let alpha_edge = (0.6 - dist_rect).clamp(0.0, 1.0);
-            let dist_center = cx.hypot(cy);
-
-            // Base obsidian background (#12151C) with subtle dark-slate border (#2A3142).
-            let (mut r, mut g, mut b) = if dist_rect > -1.3 {
-                (0x2Au8, 0x31u8, 0x42u8)
-            } else {
-                (0x12u8, 0x15u8, 0x1Cu8)
-            };
-
-            // Tactical crimson "C" core ring (#FF4655) with open right notch.
-            let in_ring = (7.2..=10.8).contains(&dist_center);
-            let in_notch = cx > 2.5 && cy.abs() < 3.6;
-            if in_ring && !in_notch {
-                (r, g, b) = (0xFF, 0x46, 0x55);
-            }
-
-            // Inner cyan active core dot (#38BDF8).
-            if dist_center <= 3.6 {
-                (r, g, b) = (0x38, 0xBD, 0xF8);
-            }
-
-            // Subtle corner tactical tick marks on the top-left / bottom-right inside the ring.
-            let a = (alpha_edge * 255.0).round().clamp(0.0, 255.0) as u8;
-            // BGRA byte order for 32-bit Windows DIBs.
-            pixels[idx] = b;
-            pixels[idx + 1] = g;
-            pixels[idx + 2] = r;
-            pixels[idx + 3] = a;
-        }
-    }
-
-    pixels
 }
 
 #[cfg(windows)]
@@ -128,7 +69,8 @@ mod platform_impl {
         WNDCLASSEXW, WS_OVERLAPPED,
     };
 
-    use super::{format_tray_tooltip, render_tray_icon_bgra32};
+    use super::format_tray_tooltip;
+    use crate::branding::{logo_bgra, APP_NAME};
     use crate::platform::{TrayCommand, TrayStatusUpdate};
 
     const TRAY_ICON_ID: u32 = 1;
@@ -141,8 +83,8 @@ mod platform_impl {
     const IDM_RESTORE_ALL: usize = 1003;
     const IDM_QUIT: usize = 1004;
 
-    const TRAY_CLASS_NAME: &str = "CoreAllocSystemTrayWindowClass";
-    const TRAY_WINDOW_TITLE: &str = "CoreAllocTrayHost";
+    const TRAY_CLASS_NAME: &str = "SystemBudgeterTrayWindow";
+    const TRAY_WINDOW_TITLE: &str = "SystemBudgeterTrayHost";
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -179,10 +121,10 @@ mod platform_impl {
         GetWindowLongW(hwnd, GWLP_USERDATA) as isize
     }
 
-    /// Creates a crisp 32x32 CoreAlloc `HICON` purely in memory via `CreateDIBSection` + `CreateIconIndirect`.
-    fn create_corealloc_icon() -> HICON {
+    /// Creates a crisp 32x32 System Budgeter `HICON` purely in memory via `CreateDIBSection` + `CreateIconIndirect`.
+    fn create_tray_icon() -> HICON {
         const SIZE: i32 = 32;
-        let bgra = render_tray_icon_bgra32();
+        let bgra = logo_bgra(SIZE as u32);
 
         // SAFETY: All GDI objects (`hdc`, `color_bmp`, `mask_bmp`) are released before returning.
         unsafe {
@@ -191,7 +133,7 @@ mod platform_impl {
             bmi.bmiHeader = BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: SIZE,
-                // Negative height = top-down DIB matching `render_tray_icon_bgra32` row order.
+                // Negative height = top-down DIB matching `crate::branding::logo_bgra` row order.
                 biHeight: -SIZE,
                 biPlanes: 1,
                 biBitCount: 32,
@@ -285,7 +227,7 @@ mod platform_impl {
                 .status
                 .lock()
                 .map(|s| format_tray_tooltip(&s))
-                .unwrap_or_else(|_| "CoreAlloc — Background".to_string());
+                .unwrap_or_else(|_| format!("{} — Idle (Background)", APP_NAME));
             write_tip_utf16(&mut nid.szTip, &tooltip);
             nid
         }
@@ -314,7 +256,7 @@ mod platform_impl {
                 .status
                 .lock()
                 .map(|s| format_tray_tooltip(&s))
-                .unwrap_or_else(|_| "CoreAlloc — Background".to_string());
+                .unwrap_or_else(|_| format!("{} — Idle (Background)", APP_NAME));
             write_tip_utf16(&mut nid.szTip, &tooltip);
 
             // SAFETY: Updating tooltip text on an existing tray icon.
@@ -351,7 +293,7 @@ mod platform_impl {
                 .map(|s| s.enforcement_active)
                 .unwrap_or(false);
 
-            let open_label = to_wide_null("Open CoreAlloc");
+            let open_label = to_wide_null(&format!("Open {}", APP_NAME));
             let toggle_label = to_wide_null(if enforcement_active {
                 "Pause Budget"
             } else {
@@ -532,7 +474,7 @@ mod platform_impl {
 
             let thread_shared = Arc::clone(&shared);
             let join = thread::Builder::new()
-                .name("corealloc-tray".to_string())
+                .name("sysbudget-tray".to_string())
                 .spawn(move || {
                     run_tray_message_loop(thread_shared, cmd_tx, ready_tx);
                 })
@@ -604,7 +546,7 @@ mod platform_impl {
 
             let _atom = RegisterClassExW(&wc);
 
-            let hicon = create_corealloc_icon();
+            let hicon = create_tray_icon();
             let state_box = Box::new(TrayWindowState {
                 shared: Arc::clone(&shared),
                 cmd_tx,
@@ -739,7 +681,7 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(&active_game),
-            "CoreAlloc — Active (Valorant)"
+            "System Budgeter — Active (Valorant)"
         );
 
         let active_profile = TrayStatusUpdate {
@@ -749,7 +691,7 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(&active_profile),
-            "CoreAlloc — Active (Custom Balanced)"
+            "System Budgeter — Active (Custom Balanced)"
         );
 
         let standby = TrayStatusUpdate {
@@ -759,11 +701,14 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(&standby),
-            "CoreAlloc — Standby (Counter-Strike 2 detected)"
+            "System Budgeter — Standby (Counter-Strike 2 detected)"
         );
 
         let idle = TrayStatusUpdate::default();
-        assert_eq!(format_tray_tooltip(&idle), "CoreAlloc — Idle (Background)");
+        assert_eq!(
+            format_tray_tooltip(&idle),
+            "System Budgeter — Idle (Background)"
+        );
     }
 
     #[test]
@@ -780,10 +725,10 @@ mod tests {
 
     #[test]
     fn rendered_tray_icon_has_expected_bgra32_dimensions_and_visible_pixels() {
-        let pixels = render_tray_icon_bgra32();
+        let pixels = crate::branding::logo_bgra(32);
         assert_eq!(pixels.len(), 32 * 32 * 4);
-        // Center pixel should be opaque cyan core dot.
-        let center_idx = ((16 * 32 + 16) * 4) as usize;
+        // Center pixel should be opaque inside the rounded dark obsidian tile.
+        let center_idx = (16 * 32 + 16) * 4;
         assert_eq!(pixels[center_idx + 3], 255);
         // Outer corner (0, 0) should be transparent outside rounded badge.
         assert_eq!(pixels[3], 0);

@@ -2,8 +2,74 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 
+use crate::branding;
 use crate::models::{AppStatusKind, CorePartition, CoreRestrictionMode, CpuTopology};
 use crate::ui::theme;
+
+/// Renders the crisp vector **System Budgeter** logo mark at `size x size` points:
+/// rounded dark obsidian tile with slate border, 3 recessed meter tracks, 3 colored
+/// resource budget bars (crimson, emerald, blurple), and the tactical cyan accent dot.
+/// Coordinates match the canonical 256×256 SVG specification in `crate::branding`.
+pub fn draw_brand_logo(ui: &mut egui::Ui, size: f32) {
+    let side = size.max(8.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter();
+    let s = side / 256.0;
+    let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+    let uv_rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        Rect::from_min_max(
+            Pos2::new(rect.left() + x0 * s, rect.top() + y0 * s),
+            Pos2::new(rect.left() + x1 * s, rect.top() + y1 * s),
+        )
+    };
+
+    // Outer rounded dark obsidian tile + slate border (14..242, rx=48, stroke=8).
+    let tile_rect = uv_rect(14.0, 14.0, 242.0, 242.0);
+    let tile_rounding = Rounding::same(48.0 * s);
+    painter.rect_filled(tile_rect, tile_rounding, rgb(branding::COLOR_TILE_BG));
+    painter.rect_stroke(
+        tile_rect,
+        tile_rounding,
+        Stroke::new((8.0 * s).max(1.0), rgb(branding::COLOR_TILE_BORDER)),
+    );
+
+    // 3 recessed horizontal meter tracks (x=38..218, h=36, rx=18).
+    let bar_rounding = Rounding::same(18.0 * s);
+    let track_color = rgb(branding::COLOR_TRACK);
+    for (y0, y1) in [(50.0, 86.0), (110.0, 146.0), (170.0, 206.0)] {
+        painter.rect_filled(uv_rect(38.0, y0, 218.0, y1), bar_rounding, track_color);
+    }
+
+    // Row 1: Crimson game budget bar (38..168, 50..86) + cyan indicator dot (cx=200, cy=68, r=16).
+    painter.rect_filled(
+        uv_rect(38.0, 50.0, 168.0, 86.0),
+        bar_rounding,
+        rgb(branding::COLOR_BAR_GAME),
+    );
+    painter.circle_filled(
+        Pos2::new(rect.left() + 200.0 * s, rect.top() + 68.0 * s),
+        (16.0 * s).max(1.0),
+        rgb(branding::COLOR_ACCENT_DOT),
+    );
+
+    // Row 2: Emerald media budget bar (38..126, 110..146).
+    painter.rect_filled(
+        uv_rect(38.0, 110.0, 126.0, 146.0),
+        bar_rounding,
+        rgb(branding::COLOR_BAR_MEDIA),
+    );
+
+    // Row 3: Blurple comms budget bar (38..110, 170..206).
+    painter.rect_filled(
+        uv_rect(38.0, 170.0, 110.0, 206.0),
+        bar_rounding,
+        rgb(branding::COLOR_BAR_COMMS),
+    );
+}
 
 /// Segment specification for the custom stacked resource allocation bar.
 #[derive(Clone, Debug)]
@@ -817,36 +883,339 @@ pub fn draw_per_core_heatmap(ui: &mut egui::Ui, topology: &CpuTopology, per_core
     });
 }
 
-/// Interactive CPU Set Setter-style click-and-drag logical core selector grid.
+/// Formats a set of logical core indices into a compact human-readable range summary
+/// such as `"C0-C5, C8"`, `"C0-C15"`, or `"None"`.
+pub fn format_core_summary(cores: &[usize]) -> String {
+    if cores.is_empty() {
+        return "None".to_string();
+    }
+    let mut sorted: Vec<usize> = cores.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+
+    for &idx in sorted.iter().skip(1) {
+        if idx == prev + 1 {
+            prev = idx;
+        } else {
+            if start == prev {
+                parts.push(format!("C{}", start));
+            } else {
+                parts.push(format!("C{}-C{}", start, prev));
+            }
+            start = idx;
+            prev = idx;
+        }
+    }
+
+    if start == prev {
+        parts.push(format!("C{}", start));
+    } else {
+        parts.push(format!("C{}-C{}", start, prev));
+    }
+
+    parts.join(", ")
+}
+
+/// Computes a balanced grid column count for `total_cores` within `avail_w`.
+fn compute_grid_columns(total_cores: usize, avail_w: f32, min_cell_w: f32, cell_gap: f32) -> usize {
+    let total = total_cores.max(1);
+    let max_cols = ((avail_w + cell_gap) / (min_cell_w + cell_gap))
+        .floor()
+        .clamp(1.0, 16.0) as usize;
+    if total <= max_cols {
+        return total;
+    }
+    let rows = total.div_ceil(max_cols);
+    total.div_ceil(rows).clamp(1, max_cols)
+}
+
+/// Ensures `selected` is strictly sorted and deduplicated.
+fn normalize_core_indices(selected: &mut Vec<usize>) {
+    selected.sort_unstable();
+    selected.dedup();
+}
+
+/// CPU Set Setter-style interactive logical core picker with quick selection presets,
+/// checkbox-style core tiles (`C0..CN`, P/E, CCD, SMT tags, mini live load bar),
+/// click-toggle and left-mouse drag-painting, and a compact selection summary.
 ///
-/// Clicking any core tile toggles its inclusion and dragging across neighboring tiles
-/// paints that same selected/unselected state smoothly in a single sweep.
-/// Returns `true` if `selected_cores` was modified on this frame.
-pub fn draw_interactive_core_grid(
+/// Always keeps `selected` sorted and deduplicated. Returns `true` if `selected` changed.
+pub fn core_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    topology: &CpuTopology,
+    per_core_usage: &[f32],
+    selected: &mut Vec<usize>,
+) -> bool {
+    normalize_core_indices(selected);
+
+    ui.push_id(id_salt, |ui| {
+        let mut changed = false;
+
+        let all_indices: Vec<usize> = if topology.cores.is_empty() {
+            (0..topology.logical_count.max(1)).collect()
+        } else {
+            let mut v = topology.all_core_indices();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let total_cores = all_indices.len().max(1);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+
+            // 1. Topology-aware quick selection buttons
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+
+                let apply_preset = |selected: &mut Vec<usize>, mut next: Vec<usize>| -> bool {
+                    normalize_core_indices(&mut next);
+                    if *selected != next {
+                        *selected = next;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if quick_chip_button(ui, "All", theme::TEXT_PRIMARY, None)
+                    .on_hover_text("Select all logical cores")
+                    .clicked()
+                    && apply_preset(selected, all_indices.clone())
+                {
+                    changed = true;
+                }
+
+                if quick_chip_button(ui, "None", theme::TEXT_SECONDARY, None)
+                    .on_hover_text("Clear all selected cores")
+                    .clicked()
+                    && apply_preset(selected, Vec::new())
+                {
+                    changed = true;
+                }
+
+                if total_cores >= 2 {
+                    let even_label = if topology.has_smt {
+                        "Even (no-SMT)"
+                    } else {
+                        "Even"
+                    };
+                    if quick_chip_button(ui, even_label, theme::ACCENT_CYAN, None)
+                        .on_hover_text(if topology.has_smt {
+                            "Select primary threads only (one thread per physical core, no SMT siblings)"
+                        } else {
+                            "Select even-numbered logical cores"
+                        })
+                        .clicked()
+                    {
+                        let next = if topology.has_smt && !topology.cores.is_empty() {
+                            topology.no_smt_core_indices()
+                        } else {
+                            all_indices
+                                .iter()
+                                .copied()
+                                .filter(|c| c % 2 == 0)
+                                .collect()
+                        };
+                        if apply_preset(selected, next) {
+                            changed = true;
+                        }
+                    }
+
+                    if quick_chip_button(ui, "Odd", theme::TEXT_SECONDARY, None)
+                        .on_hover_text("Select odd-numbered logical cores")
+                        .clicked()
+                    {
+                        let next: Vec<usize> = all_indices
+                            .iter()
+                            .copied()
+                            .filter(|c| c % 2 == 1)
+                            .collect();
+                        if apply_preset(selected, next) {
+                            changed = true;
+                        }
+                    }
+                }
+
+                if topology.has_hybrid_cores {
+                    let p_cores = topology.p_core_indices();
+                    if !p_cores.is_empty()
+                        && quick_chip_button(ui, "P-cores", theme::ACCENT_GAME, Some(theme::ACCENT_GAME))
+                            .on_hover_text("Select all Performance cores (ideal for games)")
+                            .clicked()
+                        && apply_preset(selected, p_cores)
+                    {
+                        changed = true;
+                    }
+
+                    let e_cores = topology.e_core_indices();
+                    if !e_cores.is_empty()
+                        && quick_chip_button(ui, "E-cores", theme::ACCENT_TEAL, Some(theme::ACCENT_TEAL))
+                            .on_hover_text("Select all Efficiency cores (ideal for background apps)")
+                            .clicked()
+                        && apply_preset(selected, e_cores)
+                    {
+                        changed = true;
+                    }
+                }
+
+                if topology.ccd_count > 1 {
+                    for ccd in 0..topology.ccd_count {
+                        let ccd_cores = topology.ccd_core_indices(ccd as u8);
+                        if ccd_cores.is_empty() {
+                            continue;
+                        }
+                        let accent = if ccd == 0 {
+                            theme::ACCENT_CYAN
+                        } else {
+                            theme::ACCENT_VIOLET
+                        };
+                        let label = format!("CCD{}", ccd);
+                        if quick_chip_button(ui, &label, accent, Some(accent))
+                            .on_hover_text(format!(
+                                "Select all logical cores in CCD{} / LLC group {}",
+                                ccd, ccd
+                            ))
+                            .clicked()
+                            && apply_preset(selected, ccd_cores)
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+
+                if quick_chip_button(ui, "Invert", theme::TEXT_SECONDARY, None)
+                    .on_hover_text("Flip selected and unselected cores")
+                    .clicked()
+                {
+                    let next: Vec<usize> = all_indices
+                        .iter()
+                        .copied()
+                        .filter(|c| !selected.contains(c))
+                        .collect();
+                    if apply_preset(selected, next) {
+                        changed = true;
+                    }
+                }
+            });
+
+            // 2. Click-and-drag checkbox core grid with per-picker transient drag state
+            let drag_state_id = ui.id().with("drag_paint_state");
+            let mut drag_paint_state: Option<bool> = ui
+                .ctx()
+                .data(|d| d.get_temp(drag_state_id))
+                .unwrap_or(None);
+
+            if draw_core_picker_grid(
+                ui,
+                topology,
+                &all_indices,
+                per_core_usage,
+                selected,
+                &mut drag_paint_state,
+                theme::ACCENT_CYAN,
+            ) {
+                changed = true;
+            }
+
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(drag_state_id, drag_paint_state));
+
+            // 3. Selected count & range summary footer
+            let selected_count = selected.len();
+            let selected_physical: std::collections::HashSet<u16> = selected
+                .iter()
+                .filter_map(|&idx| topology.cores.iter().find(|c| c.logical_index == idx))
+                .map(|c| c.physical_core_index)
+                .collect();
+            let summary_ranges = format_core_summary(selected);
+            let summary_text = if !topology.cores.is_empty() {
+                format!(
+                    "{}/{} cores ({})  |  {} phys",
+                    selected_count,
+                    total_cores,
+                    summary_ranges,
+                    selected_physical.len(),
+                )
+            } else {
+                format!("{}/{} cores ({})", selected_count, total_cores, summary_ranges)
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                ui.label(
+                    RichText::new(summary_text)
+                        .monospace()
+                        .size(11.0)
+                        .color(if selected_count == 0 {
+                            theme::ACCENT_AMBER
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                );
+                ui.label(
+                    RichText::new("Click or drag across tiles to paint")
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        });
+
+        normalize_core_indices(selected);
+        changed
+    })
+    .inner
+}
+
+fn quick_chip_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    text_color: Color32,
+    border_accent: Option<Color32>,
+) -> egui::Response {
+    let fill = border_accent
+        .map(|c| theme::with_alpha(c, 22))
+        .unwrap_or(theme::BG_ELEVATED);
+    let stroke = border_accent
+        .map(|c| Stroke::new(1.0_f32, theme::with_alpha(c, 120)))
+        .unwrap_or_else(|| Stroke::new(1.0_f32, theme::BORDER_STRONG));
+    let btn = egui::Button::new(RichText::new(label).size(11.0).strong().color(text_color))
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(4.0))
+        .small();
+    ui.add(btn)
+}
+
+fn draw_core_picker_grid(
     ui: &mut egui::Ui,
     topology: &CpuTopology,
+    all_indices: &[usize],
     per_core_usage: &[f32],
     selected_cores: &mut Vec<usize>,
     drag_paint_state: &mut Option<bool>,
-    mode: CoreRestrictionMode,
+    accent: Color32,
 ) -> bool {
     let mut changed = false;
-    let total_cores = topology.cores.len().max(topology.logical_count).max(1);
-    let avail_w = ui.available_width().max(220.0);
-    let cell_gap = 6.0;
-    let min_cell_w = 56.0;
-    let max_cols = ((avail_w + cell_gap) / (min_cell_w + cell_gap))
-        .floor()
-        .max(4.0) as usize;
-    let cols = total_cores.min(max_cols).clamp(1, 16);
+    let total_cores = all_indices.len().max(1);
+    let avail_w = ui.available_width().max(200.0);
+    let cell_gap = 5.0;
+    let min_cell_w = 54.0;
+    let cols = compute_grid_columns(total_cores, avail_w, min_cell_w, cell_gap);
     let rows = total_cores.div_ceil(cols);
     let cell_w =
-        ((avail_w - cell_gap * (cols.saturating_sub(1) as f32)) / cols as f32).clamp(48.0, 96.0);
-    let cell_h = 56.0;
+        ((avail_w - cell_gap * (cols.saturating_sub(1) as f32)) / cols as f32).clamp(44.0, 88.0);
+    let cell_h = 48.0;
 
+    let grid_w = (cols as f32 * cell_w + (cols.saturating_sub(1) as f32) * cell_gap).min(avail_w);
     let grid_h = rows as f32 * cell_h + (rows.saturating_sub(1) as f32) * cell_gap;
     let (grid_rect, response) =
-        ui.allocate_exact_size(Vec2::new(avail_w, grid_h), Sense::click_and_drag());
+        ui.allocate_exact_size(Vec2::new(grid_w, grid_h), Sense::click_and_drag());
 
     let (primary_pressed, primary_down, primary_released, pointer_pos) = ui.input(|i| {
         (
@@ -857,37 +1226,36 @@ pub fn draw_interactive_core_grid(
         )
     });
 
-    // Determine if pointer is inside one of our tiles
     let hit_core = pointer_pos.and_then(|pos| {
         if !grid_rect.contains(pos) {
             return None;
         }
-        for idx in 0..total_cores {
-            let row = idx / cols;
-            let col = idx % cols;
+        for (slot, &core_idx) in all_indices.iter().enumerate() {
+            let row = slot / cols;
+            let col = slot % cols;
             let x = grid_rect.left() + col as f32 * (cell_w + cell_gap);
             let y = grid_rect.top() + row as f32 * (cell_h + cell_gap);
             let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
             if rect.contains(pos) {
-                return Some(idx);
+                return Some(core_idx);
             }
         }
         None
     });
 
-    // Click starts a drag-paint stroke; holding LMB paints every hovered tile with the same state
-    if primary_pressed {
-        if let Some(idx) = hit_core {
-            let currently_selected = selected_cores.contains(&idx);
-            let next_state = !currently_selected;
+    // Start a drag-paint stroke only when this widget is directly interacted with (not occluded by a popup)
+    let pointer_targets_grid = response.hovered() || response.is_pointer_button_down_on();
+    if primary_pressed && pointer_targets_grid {
+        if let Some(core_idx) = hit_core {
+            let next_state = !selected_cores.contains(&core_idx);
             *drag_paint_state = Some(next_state);
-            set_core_selected(selected_cores, idx, next_state);
+            set_core_selected(selected_cores, core_idx, next_state);
             changed = true;
         }
     } else if primary_down {
-        if let (Some(paint_on), Some(idx)) = (*drag_paint_state, hit_core) {
-            if selected_cores.contains(&idx) != paint_on {
-                set_core_selected(selected_cores, idx, paint_on);
+        if let (Some(paint_on), Some(core_idx)) = (*drag_paint_state, hit_core) {
+            if selected_cores.contains(&core_idx) != paint_on {
+                set_core_selected(selected_cores, core_idx, paint_on);
                 changed = true;
             }
         }
@@ -897,39 +1265,33 @@ pub fn draw_interactive_core_grid(
         *drag_paint_state = None;
     }
 
-    let accent = match mode {
-        CoreRestrictionMode::CpuSet => theme::ACCENT_CYAN,
-        CoreRestrictionMode::Affinity => theme::ACCENT_AMBER,
-        CoreRestrictionMode::None => theme::ACCENT_DISCORD,
-    };
-
     let painter = ui.painter();
     let mut hovered_tip: Option<String> = None;
 
-    for idx in 0..total_cores {
-        let row = idx / cols;
-        let col = idx % cols;
+    for (slot, &core_idx) in all_indices.iter().enumerate() {
+        let row = slot / cols;
+        let col = slot % cols;
         let x = grid_rect.left() + col as f32 * (cell_w + cell_gap);
         let y = grid_rect.top() + row as f32 * (cell_h + cell_gap);
         let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
 
-        let core_info = topology.cores.get(idx);
+        let core_info = topology.cores.iter().find(|c| c.logical_index == core_idx);
         let usage = per_core_usage
-            .get(idx)
+            .get(core_idx)
             .copied()
             .or_else(|| core_info.map(|c| c.usage_pct))
             .unwrap_or(0.0)
             .clamp(0.0, 100.0);
 
-        let is_selected = selected_cores.contains(&idx);
-        let is_hovered = hit_core == Some(idx);
-        let rounding = Rounding::same(6.0);
+        let is_selected = selected_cores.contains(&core_idx);
+        let is_hovered = pointer_targets_grid && hit_core == Some(core_idx);
+        let rounding = Rounding::same(5.0);
 
         let fill = if is_selected {
             if is_hovered {
-                theme::with_alpha(accent, 78)
+                theme::with_alpha(accent, 84)
             } else {
-                theme::with_alpha(accent, 48)
+                theme::with_alpha(accent, 52)
             }
         } else if is_hovered {
             theme::BG_ELEVATED
@@ -948,12 +1310,33 @@ pub fn draw_interactive_core_grid(
         painter.rect_filled(rect, rounding, fill);
         painter.rect_stroke(rect, rounding, border);
 
-        // Top-left: Core #
+        // Top-left: crisp checkbox square + core label C0..CN
+        let cb_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 5.0, rect.top() + 5.5),
+            Vec2::splat(10.0),
+        );
+        if is_selected {
+            painter.rect_filled(cb_rect, Rounding::same(2.0), accent);
+            let p1 = Pos2::new(cb_rect.left() + 2.2, cb_rect.center().y + 0.3);
+            let p2 = Pos2::new(cb_rect.center().x - 0.6, cb_rect.bottom() - 2.3);
+            let p3 = Pos2::new(cb_rect.right() - 2.0, cb_rect.top() + 2.4);
+            let check_stroke = Stroke::new(1.6_f32, theme::BG_BASE);
+            painter.line_segment([p1, p2], check_stroke);
+            painter.line_segment([p2, p3], check_stroke);
+        } else {
+            painter.rect_filled(cb_rect, Rounding::same(2.0), theme::BG_BASE);
+            painter.rect_stroke(
+                cb_rect,
+                Rounding::same(2.0),
+                Stroke::new(1.0_f32, theme::BORDER_STRONG),
+            );
+        }
+
         painter.text(
-            Pos2::new(rect.left() + 6.0, rect.top() + 5.0),
+            Pos2::new(cb_rect.right() + 3.5, rect.top() + 5.0),
             Align2::LEFT_TOP,
-            format!("C{}", idx),
-            FontId::monospace(11.0),
+            format!("C{}", core_idx),
+            FontId::monospace(10.5),
             if is_selected {
                 theme::TEXT_PRIMARY
             } else {
@@ -961,7 +1344,7 @@ pub fn draw_interactive_core_grid(
             },
         );
 
-        // Top-right: P/E or CCD badge
+        // Top-right: P/E or CCD tag
         if let Some(info) = core_info {
             let (tag_text, tag_color) = if topology.has_hybrid_cores {
                 if info.is_p_core {
@@ -975,54 +1358,76 @@ pub fn draw_interactive_core_grid(
                 } else {
                     theme::ACCENT_VIOLET
                 };
-                (format!("CCD{}", info.ccd_index), c)
+                (format!("D{}", info.ccd_index), c)
             } else {
                 (String::new(), theme::TEXT_MUTED)
             };
 
             if !tag_text.is_empty() {
                 painter.text(
-                    Pos2::new(rect.right() - 5.0, rect.top() + 5.0),
+                    Pos2::new(rect.right() - 4.5, rect.top() + 5.0),
                     Align2::RIGHT_TOP,
                     tag_text,
                     FontId::monospace(9.0),
                     if is_selected {
                         tag_color
                     } else {
-                        theme::with_alpha(tag_color, 160)
+                        theme::with_alpha(tag_color, 175)
                     },
                 );
             }
         }
 
-        // Middle: ON/OFF indicator + optional SMT label
-        let smt_suffix = core_info
-            .filter(|c| c.is_smt_sibling)
-            .map(|_| " · SMT")
-            .unwrap_or("");
-        let state_text = if is_selected {
-            format!("ON{}", smt_suffix)
-        } else {
-            format!("OFF{}", smt_suffix)
-        };
+        // Middle row: live usage % (left) + SMT / secondary CCD badge (right)
+        let mid_y = rect.top() + 26.5;
         painter.text(
-            Pos2::new(rect.center().x, rect.center().y + 1.0),
-            Align2::CENTER_CENTER,
-            state_text,
-            FontId::proportional(9.5),
+            Pos2::new(rect.left() + 5.0, mid_y),
+            Align2::LEFT_CENTER,
+            format!("{:.0}%", usage),
+            FontId::monospace(9.5),
             if is_selected {
-                accent
+                theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_MUTED
             },
         );
 
-        // Mini live CPU load bar along the bottom of the tile
-        let bar_margin = 6.0;
-        let bar_h = 5.0;
+        if let Some(info) = core_info {
+            let secondary_tag = match (
+                topology.has_hybrid_cores && topology.ccd_count > 1,
+                info.is_smt_sibling,
+            ) {
+                (true, true) if cell_w >= 68.0 => {
+                    Some((format!("D{}·S", info.ccd_index), theme::TEXT_SECONDARY))
+                }
+                (_, true) => Some(("SMT".to_string(), theme::TEXT_MUTED)),
+                (true, false) => {
+                    let c = if info.ccd_index == 0 {
+                        theme::ACCENT_CYAN
+                    } else {
+                        theme::ACCENT_VIOLET
+                    };
+                    Some((format!("D{}", info.ccd_index), theme::with_alpha(c, 190)))
+                }
+                (false, false) => None,
+            };
+            if let Some((tag, color)) = secondary_tag {
+                painter.text(
+                    Pos2::new(rect.right() - 4.5, mid_y),
+                    Align2::RIGHT_CENTER,
+                    tag,
+                    FontId::proportional(8.5),
+                    color,
+                );
+            }
+        }
+
+        // Bottom: mini live CPU utilization bar
+        let bar_margin = 5.0;
+        let bar_h = 4.0;
         let bar_bg = Rect::from_min_max(
-            Pos2::new(rect.left() + bar_margin, rect.bottom() - bar_h - 5.0),
-            Pos2::new(rect.right() - bar_margin, rect.bottom() - 5.0),
+            Pos2::new(rect.left() + bar_margin, rect.bottom() - bar_h - 4.5),
+            Pos2::new(rect.right() - bar_margin, rect.bottom() - 4.5),
         );
         painter.rect_filled(bar_bg, Rounding::same(2.0), theme::BG_BASE);
 
@@ -1039,7 +1444,7 @@ pub fn draw_interactive_core_grid(
 
         if is_hovered {
             hovered_tip = Some(format_core_tooltip(
-                idx,
+                core_idx,
                 core_info,
                 topology,
                 usage,
@@ -1053,6 +1458,43 @@ pub fn draw_interactive_core_grid(
     }
 
     changed
+}
+
+/// Interactive CPU Set Setter-style click-and-drag logical core selector grid.
+///
+/// Clicking any core tile toggles its inclusion and dragging across neighboring tiles
+/// paints that same selected/unselected state smoothly in a single sweep.
+/// Returns `true` if `selected_cores` was modified on this frame.
+pub fn draw_interactive_core_grid(
+    ui: &mut egui::Ui,
+    topology: &CpuTopology,
+    per_core_usage: &[f32],
+    selected_cores: &mut Vec<usize>,
+    drag_paint_state: &mut Option<bool>,
+    mode: CoreRestrictionMode,
+) -> bool {
+    let all_indices: Vec<usize> = if topology.cores.is_empty() {
+        (0..topology.logical_count.max(1)).collect()
+    } else {
+        let mut v = topology.all_core_indices();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let accent = match mode {
+        CoreRestrictionMode::CpuSet => theme::ACCENT_CYAN,
+        CoreRestrictionMode::Affinity => theme::ACCENT_AMBER,
+        CoreRestrictionMode::None => theme::ACCENT_DISCORD,
+    };
+    draw_core_picker_grid(
+        ui,
+        topology,
+        &all_indices,
+        per_core_usage,
+        selected_cores,
+        drag_paint_state,
+        accent,
+    )
 }
 
 fn set_core_selected(selected: &mut Vec<usize>, core_idx: usize, enable: bool) {
@@ -1101,10 +1543,64 @@ fn format_core_tooltip(
     }
     if let Some(sel) = selected {
         lines.push(if sel {
-            "Selected in mask (click or drag to unselect)".to_string()
+            "Selected (click or drag to unselect)".to_string()
         } else {
-            "Excluded from mask (click or drag to select)".to_string()
+            "Excluded (click or drag to select)".to_string()
         });
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_core_summary_compresses_ranges() {
+        assert_eq!(format_core_summary(&[]), "None");
+        assert_eq!(format_core_summary(&[0]), "C0");
+        assert_eq!(format_core_summary(&[0, 1, 2, 3, 4, 5, 8]), "C0-C5, C8");
+        assert_eq!(format_core_summary(&[8, 2, 1, 0, 2, 9]), "C0-C2, C8-C9");
+        assert_eq!(format_core_summary(&[0, 2, 4, 6]), "C0, C2, C4, C6");
+    }
+
+    #[test]
+    fn grid_columns_wrap_cleanly_for_4_to_64_cores() {
+        assert_eq!(compute_grid_columns(4, 500.0, 54.0, 5.0), 4);
+        assert_eq!(compute_grid_columns(8, 500.0, 54.0, 5.0), 8);
+        assert_eq!(compute_grid_columns(16, 600.0, 54.0, 5.0), 8);
+        assert_eq!(compute_grid_columns(32, 600.0, 54.0, 5.0), 8);
+        assert_eq!(compute_grid_columns(64, 1000.0, 54.0, 5.0), 16);
+        assert!(compute_grid_columns(64, 300.0, 54.0, 5.0) <= 5);
+    }
+
+    #[test]
+    fn normalize_core_indices_sorts_and_dedups() {
+        let mut v = vec![5, 2, 5, 0, 3, 2];
+        normalize_core_indices(&mut v);
+        assert_eq!(v, vec![0, 2, 3, 5]);
+    }
+
+    #[test]
+    fn core_picker_renders_cleanly_for_4_16_and_64_cores() {
+        let ctx = egui::Context::default();
+        for core_count in [4usize, 16, 64] {
+            let topo = CpuTopology::flat_fallback(core_count, format!("{}-Core CPU", core_count));
+            let usage = vec![35.0_f32; core_count];
+            let mut selected = vec![3, 1, 3, 0];
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let changed = core_picker(
+                        ui,
+                        ("test_picker", core_count),
+                        &topo,
+                        &usage,
+                        &mut selected,
+                    );
+                    assert!(!changed);
+                });
+            });
+            assert_eq!(selected, vec![0, 1, 3]);
+        }
+    }
 }

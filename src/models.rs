@@ -210,15 +210,93 @@ impl CoreMask {
     }
 }
 
+/// Persistent per-executable CPU core assignment rule (CPU Set Setter style).
+///
+/// When `enabled == true`, the watchdog automatically applies `core_indices` using `mode`
+/// to every newly seen PID matching `exe_name`, regardless of whether budget enforcement
+/// is engaged. Anti-cheat services remain hard-blocked; games only permit `CpuSet` mode.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProcessCoreRule {
+    pub exe_name: String,
+    pub core_indices: Vec<usize>,
+    pub mode: CoreRestrictionMode,
+    pub enabled: bool,
+}
+
+impl Default for ProcessCoreRule {
+    fn default() -> Self {
+        Self {
+            exe_name: String::new(),
+            core_indices: Vec::new(),
+            mode: CoreRestrictionMode::CpuSet,
+            enabled: true,
+        }
+    }
+}
+
+impl ProcessCoreRule {
+    /// Case-insensitive match against a running process name (handles optional `.exe` suffix
+    /// and comma-separated executable patterns).
+    pub fn matches_process_name(&self, process_name: &str) -> bool {
+        let proc_norm = normalize_exe_name(process_name);
+        if proc_norm.is_empty() {
+            return false;
+        }
+        self.exe_name
+            .split(',')
+            .map(normalize_exe_name)
+            .filter(|pat| !pat.is_empty())
+            .any(|pat| pat == proc_norm)
+    }
+}
+
+/// Formats a list of logical core indices into a compact human-readable range summary,
+/// e.g. `[0, 1, 2, 3, 4, 5, 8]` -> `"C0-C5, C8"`, `[]` -> `"None"`.
+pub fn format_core_indices_summary(core_indices: &[usize]) -> String {
+    if core_indices.is_empty() {
+        return "None".to_string();
+    }
+    let mut sorted = core_indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+
+    for &idx in &sorted[1..] {
+        if idx == prev + 1 {
+            prev = idx;
+        } else {
+            if start == prev {
+                parts.push(format!("C{}", start));
+            } else {
+                parts.push(format!("C{}-C{}", start, prev));
+            }
+            start = idx;
+            prev = idx;
+        }
+    }
+
+    if start == prev {
+        parts.push(format!("C{}", start));
+    } else {
+        parts.push(format!("C{}-C{}", start, prev));
+    }
+
+    parts.join(", ")
+}
+
 /// Persistent application behavior and system tray settings.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppSettings {
-    /// Hide CoreAlloc to the system tray when the window close (`X`) button is pressed.
+    /// Hide System Budgeter to the system tray when the window close (`X`) button is pressed.
     pub minimize_to_tray_on_close: bool,
     /// Start hidden in the system tray instead of immediately showing the main window.
     pub start_minimized: bool,
-    /// Register CoreAlloc in `HKCU\...\Run` to auto-launch minimized with Windows.
+    /// Register System Budgeter in `HKCU\...\Run` to auto-launch minimized with Windows.
     pub start_with_windows: bool,
     /// Restore all core masks, priorities, EcoQoS, Job Objects, and power plans when exiting.
     pub clear_masks_on_exit: bool,
@@ -310,6 +388,10 @@ pub struct AppBudgetRule {
     /// Restriction mechanism for core pinning (`CpuSet`, `Affinity`, or `None`).
     #[serde(default)]
     pub core_mode: CoreRestrictionMode,
+    /// Explicit logical core indices selected directly by the user (CPU Set Setter style).
+    /// When non-empty, overrides `core_mask_id` and `pin_to_background_cores`.
+    #[serde(default)]
+    pub custom_core_indices: Vec<usize>,
 }
 
 fn default_true() -> bool {
@@ -376,6 +458,10 @@ pub struct ResourceProfile {
     /// Core restriction mode applied to the target game (defaults to `CpuSet`).
     #[serde(default)]
     pub game_core_mode: CoreRestrictionMode,
+    /// Explicit logical core indices selected directly for the target game.
+    /// When non-empty, overrides `game_core_mask_id`.
+    #[serde(default)]
+    pub game_custom_core_indices: Vec<usize>,
     /// Managed background applications to constrain while gaming.
     pub background_apps: Vec<AppBudgetRule>,
 }
@@ -407,7 +493,7 @@ impl ResourceProfile {
         !game_norm.is_empty() && proc_norm == game_norm
     }
 
-    /// Built-in default presets shipped with CoreAlloc.
+    /// Built-in default presets shipped with System Budgeter.
     pub fn builtin_presets() -> Vec<ResourceProfile> {
         vec![
             ResourceProfile {
@@ -424,6 +510,7 @@ impl ResourceProfile {
                 reserved_game_cores: 0,
                 game_core_mask_id: Some(MASK_ID_GAME_CORES.to_string()),
                 game_core_mode: CoreRestrictionMode::CpuSet,
+                game_custom_core_indices: Vec::new(),
                 background_apps: vec![
                     AppBudgetRule {
                         app_name: "Spotify".to_string(),
@@ -437,6 +524,7 @@ impl ResourceProfile {
                         trim_working_set: true,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
+                        custom_core_indices: Vec::new(),
                     },
                     AppBudgetRule {
                         app_name: "Discord".to_string(),
@@ -450,6 +538,7 @@ impl ResourceProfile {
                         trim_working_set: true,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
+                        custom_core_indices: Vec::new(),
                     },
                 ],
             },
@@ -467,6 +556,7 @@ impl ResourceProfile {
                 reserved_game_cores: 0,
                 game_core_mask_id: Some(MASK_ID_GAME_CORES.to_string()),
                 game_core_mode: CoreRestrictionMode::CpuSet,
+                game_custom_core_indices: Vec::new(),
                 background_apps: vec![
                     AppBudgetRule {
                         app_name: "Discord".to_string(),
@@ -480,6 +570,7 @@ impl ResourceProfile {
                         trim_working_set: true,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
+                        custom_core_indices: Vec::new(),
                     },
                     AppBudgetRule {
                         app_name: "Browser".to_string(),
@@ -493,6 +584,7 @@ impl ResourceProfile {
                         trim_working_set: true,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
+                        custom_core_indices: Vec::new(),
                     },
                 ],
             },
@@ -510,6 +602,7 @@ impl ResourceProfile {
                 reserved_game_cores: 0,
                 game_core_mask_id: Some(MASK_ID_GAME_CORES.to_string()),
                 game_core_mode: CoreRestrictionMode::CpuSet,
+                game_custom_core_indices: Vec::new(),
                 background_apps: vec![
                     AppBudgetRule {
                         app_name: "Spotify".to_string(),
@@ -523,6 +616,7 @@ impl ResourceProfile {
                         trim_working_set: true,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
+                        custom_core_indices: Vec::new(),
                     },
                     AppBudgetRule {
                         app_name: "Discord".to_string(),
@@ -536,6 +630,7 @@ impl ResourceProfile {
                         trim_working_set: true,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
+                        custom_core_indices: Vec::new(),
                     },
                     AppBudgetRule {
                         app_name: "Chrome".to_string(),
@@ -549,6 +644,7 @@ impl ResourceProfile {
                         trim_working_set: true,
                         core_mask_id: None,
                         core_mode: CoreRestrictionMode::CpuSet,
+                        custom_core_indices: Vec::new(),
                     },
                 ],
             },

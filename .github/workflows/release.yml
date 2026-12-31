@@ -79,29 +79,29 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
 
-          $exePath = "target\x86_64-pc-windows-msvc\release\corealloc.exe"
+          $exePath = "target\x86_64-pc-windows-msvc\release\system-budgeter.exe"
           if (-not (Test-Path $exePath)) {
             throw "Expected release binary not found at $exePath"
           }
 
-          # Standalone portable executable (double-click to run)
-          Copy-Item $exePath "dist\CoreAlloc-Windows-x64.exe"
+          # Standalone portable executable (double-click to run, with embedded assets/icon.ico)
+          Copy-Item $exePath "dist\SystemBudgeter-Windows-x64.exe"
 
-          # Portable zip bundle with CoreAlloc.exe, README.md, and LICENSE
-          Copy-Item $exePath "staging\CoreAlloc.exe"
+          # Portable zip bundle with SystemBudgeter.exe, README.md, and LICENSE
+          Copy-Item $exePath "staging\SystemBudgeter.exe"
           Copy-Item "README.md" "staging\README.md"
           Copy-Item "LICENSE" "staging\LICENSE"
-          Compress-Archive -Path "staging\*" -DestinationPath "dist\CoreAlloc-Windows-x64-Portable.zip" -Force
+          Compress-Archive -Path "staging\*" -DestinationPath "dist\SystemBudgeter-Windows-x64-Portable.zip" -Force
 
           Get-ChildItem dist | Format-Table Name, Length
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: corealloc-windows-x64
+          name: system-budgeter-windows-x64
           path: |
-            dist/CoreAlloc-Windows-x64.exe
-            dist/CoreAlloc-Windows-x64-Portable.zip
+            dist/SystemBudgeter-Windows-x64.exe
+            dist/SystemBudgeter-Windows-x64-Portable.zip
           if-no-files-found: error
 
   release:
@@ -115,7 +115,7 @@ jobs:
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
-          name: corealloc-windows-x64
+          name: system-budgeter-windows-x64
           path: release-assets
 
       - name: Verify release assets
@@ -124,17 +124,26 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "CoreAlloc ${{ github.ref_name }}"
+          name: "System Budgeter ${{ github.ref_name }}"
           generate_release_notes: true
           body: |
-            ## CoreAlloc ${{ github.ref_name }} — Anti-Cheat-Safe CPU Set Setter, Background Core Manager & Game Resource Budgeter
+            ## System Budgeter ${{ github.ref_name }} — Anti-Cheat-Safe Windows Game CPU & RAM Resource Budgeter
+
+            *(Rebranded from CoreAlloc with a new minimalist 3-bar resource-meter logo embedded across the Windows `.exe`, window titlebar/taskbar, System Tray, and desktop UI.)*
 
             ### Quick Download (No Coding Required)
-            - **`CoreAlloc-Windows-x64.exe`** — Single-file portable Windows x64 executable. Double-click to run (right-click **Run as Administrator** for full Job Object enforcement and High Performance Power Plan switching).
-            - **`CoreAlloc-Windows-x64-Portable.zip`** — Portable archive containing `CoreAlloc.exe`, `README.md`, and `LICENSE`.
+            - **`SystemBudgeter-Windows-x64.exe`** — Single-file portable Windows x64 executable with the embedded System Budgeter app icon. Double-click to run (right-click **Run as Administrator** for full Job Object enforcement and High Performance Power Plan switching).
+            - **`SystemBudgeter-Windows-x64-Portable.zip`** — Portable archive containing `SystemBudgeter.exe`, `README.md`, and `LICENSE`.
 
-            ### Highlights in v2.0
-            - **Background & System Tray Mode:** Closing the window silently minimizes CoreAlloc to the Windows System Tray while a dedicated background watchdog thread continues enforcing rules and auto-detecting games with near-0% GUI overhead. Includes right-click tray controls (**Open**, **Engage/Pause Budget**, **Restore All Masks**, **Quit & Restore**), **Start with Windows**, and `--minimized` / `--tray` launch support.
+            ### What's New in v2.1.0
+            - **Rebranded to System Budgeter:** Unified branding across the executable, window titlebar, System Tray tooltips & menu, CLI (`system-budgeter`), and settings.
+            - **New Minimalist Logo Everywhere:** Clean dark-obsidian tile with 3 colored resource-budget bars embedded in `SystemBudgeter-Windows-x64.exe` (multi-res `16x16`–`256x256` ICO via `winresource`), the desktop window/taskbar icon, the Windows System Tray icon, and the in-app navigation bar.
+            - **CPU Set Setter-Style Per-Core Picker & Persistent Process Rules:** Tick or click-and-drag exact logical cores (`C0..CN`) for your target game, any managed background app (directly inline via `Custom...` on Dashboard cards), or any running Windows process in the reworked **CPU Cores** tab. Save persistent **Process Core Rules** that automatically enforce your chosen cores once per newly launched PID—even when budget enforcement is paused—while keeping anti-cheat services hard-blocked and games restricted to safe `CPU Set` hints.
+            - **High-Contrast Visible Sliders:** Fixed invisible slider tracks on the Dashboard RAM Budget %, CPU Hard Cap %, and Profile configuration sliders with high-contrast rails, accent-colored trailing fills, crisp circular handles, and responsive wrapping.
+            - **Seamless Upgrade from CoreAlloc:** Automatically migrates existing legacy CoreAlloc saved profiles on first launch and cleans up any legacy `CoreAlloc` Windows startup Run key entry when toggling **Start with Windows**.
+
+            ### Core Capabilities
+            - **Background & System Tray Mode:** Closing the window silently minimizes System Budgeter to the Windows System Tray while a dedicated background watchdog thread (`sysbudget-watchdog`) continues enforcing rules and auto-detecting games with near-0% GUI overhead. Includes right-click tray controls (**Open System Budgeter**, **Engage/Pause Budget**, **Restore All Masks**, **Quit & Restore**), **Start with Windows**, and `--minimized` / `--tray` launch support.
             - **CPU Set Setter-Style Core Control:** Native Windows **CPU Sets** (`SetProcessDefaultCpuSets` + per-thread `SetThreadSelectedCpuSets`) alongside conflict-free **Hard Affinity** for background apps.
             - **Real Hardware Topology & Live Heatmap:** Detects Intel Hybrid P/E-Cores, AMD Dual-CCD / Multi-LLC domains, and SMT/Hyper-Threading via `GetSystemCpuSetInformation`, auto-generating masks (**P-Cores Only**, **E-Cores Only**, **CCD 0**, **CCD 1**, **No-SMT**) with an interactive click-and-drag Core Mask editor and live per-core usage heatmap.
             - **RAM & CPU Resource Budgeting:** Preserves the honest, reversible **Valorant + Spotify + Discord (45% -> 27% / 9% / 9%)** preset with Windows Job Object CPU hard caps, working-set soft caps/trimming, priority classes, EcoQoS, and High Performance Power Plan switching.
@@ -144,5 +153,5 @@ jobs:
             - Kernel anti-cheat services (`vgc`, `vgtray`, `vgk`, `EasyAntiCheat*`, `BEService`, `BEDaisy`, `faceitservice`) are strictly hard-blocked across all code paths.
             - Automatically restores all Windows CPU Sets, core affinities, Job Objects, priorities, EcoQoS states, and power plans on exit.
           files: |
-            release-assets/CoreAlloc-Windows-x64.exe
-            release-assets/CoreAlloc-Windows-x64-Portable.zip
+            release-assets/SystemBudgeter-Windows-x64.exe
+            release-assets/SystemBudgeter-Windows-x64-Portable.zip

@@ -54,6 +54,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::allocator::is_anti_cheat_protected_process;
+use crate::branding::{APP_NAME, APP_REGISTRY_VALUE, LEGACY_REGISTRY_VALUE};
 use crate::models::{
     normalize_exe_name, AppBudgetRule, CoreRestrictionMode, CpuCoreInfo, CpuTopology,
     EnforcementAction, EnforcementReport, PriorityClass, ProcessInfo, SystemSnapshot,
@@ -73,9 +74,8 @@ const TRIM_COOLDOWN: Duration = Duration::from_secs(4);
 /// Windows High Performance power scheme (`GUID_MIN_POWER_SAVINGS`).
 const GUID_MIN_POWER_SAVINGS: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
 
-/// Registry Run subkey and value name for Start with Windows (`HKCU\...\Run`).
+/// Registry Run subkey for Start with Windows (`HKCU\...\Run`).
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE_NAME: &str = "CoreAlloc";
 
 /// Strictly minimal Win32 access mask for managed background apps:
 /// - `PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION`: priority, EcoQoS, affinity
@@ -102,7 +102,7 @@ const CPU_SET_MINIMAL_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_SET_LIMITED_INFORM
 const RESTORE_FULL_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
 
-/// Hard-blocked anti-cheat services & kernel drivers that CoreAlloc MUST NEVER open a handle to,
+/// Hard-blocked anti-cheat services & kernel drivers that System Budgeter MUST NEVER open a handle to,
 /// even with `PROCESS_SET_LIMITED_INFORMATION`.
 const HARD_BLOCKED_ANTI_CHEAT_SERVICES: &[&str] = &[
     // Riot Vanguard & Riot Client services
@@ -221,7 +221,7 @@ struct ManagedJob {
     ineligible_pids: HashSet<u32>,
 }
 
-/// Original OS scheduling state captured before CoreAlloc's first modification to a PID.
+/// Original OS scheduling state captured before System Budgeter's first modification to a PID.
 #[derive(Clone, Copy, Debug, Default)]
 struct SavedProcessState {
     original_affinity: Option<usize>,
@@ -485,7 +485,7 @@ impl Win32Backend {
         }
     }
 
-    /// Detects whether CoreAlloc is running with elevated Administrator privileges via
+    /// Detects whether System Budgeter is running with elevated Administrator privileges via
     /// `OpenProcessToken` + `GetTokenInformation(TokenElevation)`.
     fn detect_elevation() -> bool {
         // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not need to be closed.
@@ -649,7 +649,7 @@ impl Win32Backend {
         unsafe { SetProcessAffinityMask(proc_handle.raw(), restore_mask) != 0 }
     }
 
-    /// Converts CoreAlloc's `PriorityClass` enum to the corresponding Win32 priority class constant.
+    /// Converts System Budgeter's `PriorityClass` enum to the corresponding Win32 priority class constant.
     fn map_priority_class(priority: PriorityClass) -> PROCESS_CREATION_FLAGS {
         match priority {
             PriorityClass::Idle => IDLE_PRIORITY_CLASS,
@@ -833,13 +833,13 @@ impl Win32Backend {
             return Some(format!("System kernel PID {} is protected", pid));
         }
         if pid == std::process::id() {
-            return Some("Refused to throttle CoreAlloc's own process".to_string());
+            return Some(format!("Refused to throttle {}'s own process", APP_NAME));
         }
         if let Some(name) = self.last_pid_names.get(&pid) {
             if is_hard_blocked_anti_cheat_service(name) || is_anti_cheat_protected_process(name) {
                 return Some(format!(
                     "Refused to open anti-cheat protected process '{}' (PID {})",
-                    name, pid
+                    name, pid,
                 ));
             }
         }
@@ -857,7 +857,7 @@ impl Win32Backend {
             return Some(format!("System kernel PID {} is protected", pid));
         }
         if pid == std::process::id() {
-            return Some("Refused to modify CoreAlloc's own process".to_string());
+            return Some(format!("Refused to modify {}'s own process", APP_NAME));
         }
         if let Some(name) = self.last_pid_names.get(&pid) {
             if is_hard_blocked_anti_cheat_service(name) {
@@ -876,7 +876,7 @@ impl Win32Backend {
         None
     }
 
-    /// Queries the full path of the currently running CoreAlloc executable via `GetModuleFileNameW`.
+    /// Queries the full path of the currently running System Budgeter executable via `GetModuleFileNameW`.
     fn current_executable_path() -> Result<String, String> {
         let mut buf: Vec<u16> = vec![0u16; 260];
         loop {
@@ -1604,7 +1604,8 @@ impl PlatformBackend for Win32Backend {
 
     fn set_start_with_windows(&self, enable: bool) -> Result<String, String> {
         let subkey_w = to_wide_null(RUN_SUBKEY);
-        let value_name_w = to_wide_null(RUN_VALUE_NAME);
+        let value_name_w = to_wide_null(APP_REGISTRY_VALUE);
+        let legacy_name_w = to_wide_null(LEGACY_REGISTRY_VALUE);
 
         if enable {
             let exe_path = Self::current_executable_path()?;
@@ -1648,10 +1649,14 @@ impl PlatformBackend for Win32Backend {
             };
             if set_err != ERROR_SUCCESS {
                 return Err(format!(
-                    "RegSetValueExW('CoreAlloc') failed (Win32 error {})",
-                    set_err
+                    "RegSetValueExW('{}') failed (Win32 error {})",
+                    APP_REGISTRY_VALUE, set_err
                 ));
             }
+
+            // Best-effort cleanup of any legacy `CoreAlloc` startup entry so upgrades never duplicate.
+            // SAFETY: Deleting only the legacy Run value under the already-opened HKCU Run key.
+            let _ = unsafe { RegDeleteValueW(hkey, legacy_name_w.as_ptr()) };
 
             Ok(format!("Enabled Start with Windows ({})", command))
         } else {
@@ -1677,14 +1682,15 @@ impl PlatformBackend for Win32Backend {
             }
             let _key = OwnedRegKey(hkey);
 
-            // SAFETY: Deleting only CoreAlloc's own Run value.
+            // SAFETY: Deleting only System Budgeter's own Run value (and any legacy CoreAlloc entry).
             let del_err = unsafe { RegDeleteValueW(hkey, value_name_w.as_ptr()) };
+            let _ = unsafe { RegDeleteValueW(hkey, legacy_name_w.as_ptr()) };
             if del_err == ERROR_SUCCESS || del_err == ERROR_FILE_NOT_FOUND {
                 Ok("Disabled Start with Windows".to_string())
             } else {
                 Err(format!(
-                    "RegDeleteValueW('CoreAlloc') failed (Win32 error {})",
-                    del_err
+                    "RegDeleteValueW('{}') failed (Win32 error {})",
+                    APP_REGISTRY_VALUE, del_err
                 ))
             }
         }
@@ -1692,7 +1698,7 @@ impl PlatformBackend for Win32Backend {
 
     fn is_start_with_windows_enabled(&self) -> bool {
         let subkey_w = to_wide_null(RUN_SUBKEY);
-        let value_name_w = to_wide_null(RUN_VALUE_NAME);
+        let value_name_w = to_wide_null(APP_REGISTRY_VALUE);
 
         let mut hkey: HKEY = ptr::null_mut();
         // SAFETY: Read-only query on current user's Run key; closed via `OwnedRegKey`.

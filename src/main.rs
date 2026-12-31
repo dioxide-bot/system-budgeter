@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use corealloc::allocator::AllocatorEngine;
-use corealloc::platform::tray::TrayController;
-use corealloc::platform::TrayStatusUpdate;
+use system_budgeter::allocator::AllocatorEngine;
+use system_budgeter::branding::{APP_NAME, APP_SLUG};
+use system_budgeter::platform::tray::TrayController;
+use system_budgeter::platform::TrayStatusUpdate;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -17,14 +18,16 @@ fn main() -> eframe::Result<()> {
 
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         eprintln!(
-            "CoreAlloc v{} — Lightweight anti-cheat-safe CPU Set Setter, core manager & RAM/CPU budgeter\n\
-             Usage: corealloc [--minimized] [--demo]\n\
+            "{} v{} — Anti-cheat-safe Windows Game CPU & RAM Resource Budgeter\n\
+             Usage: {} [--minimized] [--demo]\n\
              \n\
              Options:\n\
                -m, --minimized  Start minimized in the system tray (alias: --tray)\n\
                -d, --demo       Run with realistic simulated hybrid 16-thread telemetry\n\
                -h, --help       Show this help message",
-            env!("CARGO_PKG_VERSION")
+            APP_NAME,
+            env!("CARGO_PKG_VERSION"),
+            APP_SLUG,
         );
         return Ok(());
     }
@@ -50,7 +53,7 @@ fn main() -> eframe::Result<()> {
     let watchdog_tray = tray_handle.clone();
 
     let watchdog_handle = std::thread::Builder::new()
-        .name("corealloc-watchdog".to_string())
+        .name("sysbudget-watchdog".to_string())
         .spawn(move || {
             let mut last_status: Option<TrayStatusUpdate> = Some(initial_tray_status);
 
@@ -88,7 +91,7 @@ fn main() -> eframe::Result<()> {
             }
         });
 
-    let result = corealloc::ui::run_app(
+    let result = system_budgeter::ui::run_app(
         Arc::clone(&shared_engine),
         tray_rx,
         tray_handle,

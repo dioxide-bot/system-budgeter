@@ -11,13 +11,13 @@ pub mod win32;
 /// Commands sent from the native system tray icon/menu to the desktop GUI loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
-    /// Restore / show and focus the main CoreAlloc window.
+    /// Restore / show and focus the main System Budgeter window.
     ShowWindow,
     /// Toggle budget and core-mask enforcement on/off.
     ToggleEnforcement,
     /// Immediately restore all modified processes, CPU Sets, affinities, and power plans.
     RestoreAll,
-    /// Cleanly restore (if configured) and exit CoreAlloc completely.
+    /// Cleanly restore (if configured) and exit System Budgeter completely.
     Quit,
 }
 

@@ -21,7 +21,7 @@ pub struct ProfilesState {
 /// Renders the Profiles Manager, Budget Editor, Background & System Tray Settings,
 /// JSON Export/Import, and Live Enforcement Log.
 ///
-/// Returns `true` if the user explicitly clicked **"Quit CoreAlloc & Restore All"**.
+/// Returns `true` if the user explicitly clicked **"Quit System Budgeter & Restore All"**.
 pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut ProfilesState) -> bool {
     let total_ram_bytes = engine.snapshot().total_ram_bytes.max(1);
     let total_ram_mb = total_ram_bytes as f64 / (1024.0 * 1024.0);
@@ -58,7 +58,7 @@ pub fn show(ui: &mut egui::Ui, engine: &mut AllocatorEngine, state: &mut Profile
 
             // Two-column split on wide windows:
             // Left = Presets & Profile Editor, Right = Background & Tray Settings + Activity Log
-            let wide_layout = ui.available_width() >= 860.0;
+            let wide_layout = ui.available_width() >= 1040.0;
             if wide_layout {
                 ui.columns(2, |cols| {
                     render_profiles_editor(
@@ -230,6 +230,7 @@ fn render_profiles_editor(
                     reserved_game_cores: 0,
                     game_core_mask_id: Some(MASK_ID_GAME_CORES.to_string()),
                     game_core_mode: CoreRestrictionMode::CpuSet,
+                    game_custom_core_indices: Vec::new(),
                     background_apps: vec![
                         AppBudgetRule {
                             app_name: "Spotify".to_string(),
@@ -243,6 +244,7 @@ fn render_profiles_editor(
                             trim_working_set: true,
                             core_mask_id: None,
                             core_mode: CoreRestrictionMode::CpuSet,
+                            custom_core_indices: Vec::new(),
                         },
                         AppBudgetRule {
                             app_name: "Discord".to_string(),
@@ -256,6 +258,7 @@ fn render_profiles_editor(
                             trim_working_set: true,
                             core_mask_id: None,
                             core_mode: CoreRestrictionMode::CpuSet,
+                            custom_core_indices: Vec::new(),
                         },
                     ],
                 });
@@ -266,8 +269,10 @@ fn render_profiles_editor(
             if ui.button("Reset Presets").clicked() {
                 engine.reset_presets();
                 engine.tick();
-                state.feedback_banner =
-                    Some(("Restored built-in CoreAlloc presets.".to_string(), true));
+                state.feedback_banner = Some((
+                    "Restored built-in System Budgeter presets.".to_string(),
+                    true,
+                ));
             }
         });
     });
@@ -331,10 +336,14 @@ fn render_profiles_editor(
                             .color(theme::TEXT_SECONDARY),
                     );
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let slider_w = (ui.available_width() - 140.0).clamp(120.0, 190.0);
+                        theme::add_accent_slider(
+                            ui,
                             egui::Slider::new(&mut profile.target_ram_total_pct, 15.0..=95.0)
                                 .step_by(1.0)
                                 .suffix("%"),
+                            theme::ACCENT_CYAN,
+                            slider_w,
                         );
                         let mb = total_ram_mb * (profile.target_ram_total_pct as f64 / 100.0);
                         ui.label(
@@ -352,10 +361,14 @@ fn render_profiles_editor(
                             .color(theme::TEXT_SECONDARY),
                     );
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let slider_w = (ui.available_width() - 140.0).clamp(120.0, 190.0);
+                        theme::add_accent_slider(
+                            ui,
                             egui::Slider::new(&mut profile.game_ram_target_pct, 10.0..=85.0)
                                 .step_by(1.0)
                                 .suffix("%"),
+                            theme::ACCENT_GAME,
+                            slider_w,
                         );
                         let mb = total_ram_mb * (profile.game_ram_target_pct as f64 / 100.0);
                         ui.label(
@@ -374,8 +387,12 @@ fn render_profiles_editor(
                     );
                     ui.horizontal(|ui| {
                         let max_game_cores = logical_cores.saturating_sub(1).max(1);
-                        ui.add(
+                        let slider_w = (ui.available_width() - 155.0).clamp(120.0, 190.0);
+                        theme::add_accent_slider(
+                            ui,
                             egui::Slider::new(&mut profile.reserved_game_cores, 0..=max_game_cores),
+                            theme::ACCENT_SPOTIFY,
+                            slider_w,
                         );
                         let label = if profile.reserved_game_cores == 0 {
                             "Auto (~75%)".to_string()
@@ -410,7 +427,7 @@ fn render_profiles_editor(
                             }),
                     )
                     .on_hover_text(
-                        "Recommended ON: CoreAlloc never opens process handles on Valorant, Vanguard, EAC, or BattlEye.",
+                        "Recommended ON: System Budgeter never opens process handles on Valorant, Vanguard, EAC, or BattlEye.",
                     );
                 });
 
@@ -588,7 +605,7 @@ fn render_background_settings_card(
                     .color(theme::TEXT_PRIMARY),
             )
             .on_hover_text(
-                "Clicking the window Close (X) button hides CoreAlloc to the Windows System Tray while the background watchdog thread continues monitoring games.",
+                "Clicking the window Close (X) button hides System Budgeter to the Windows System Tray while the background watchdog thread continues monitoring games.",
             );
         });
 
@@ -603,7 +620,7 @@ fn render_background_settings_card(
                     .color(theme::TEXT_SECONDARY),
             )
             .on_hover_text(
-                "Start CoreAlloc hidden in the System Tray (equivalent to launching with --minimized). Click the tray icon anytime to open.",
+                "Start System Budgeter hidden in the System Tray (equivalent to launching with --minimized). Click the tray icon anytime to open.",
             );
         });
 
@@ -618,7 +635,7 @@ fn render_background_settings_card(
                     .color(theme::TEXT_SECONDARY),
             )
             .on_hover_text(
-                "Registers CoreAlloc under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run with --minimized so it launches silently at Windows sign-in.",
+                "Registers System Budgeter under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run with --minimized so it launches silently at Windows sign-in.",
             );
         });
 
@@ -633,7 +650,7 @@ fn render_background_settings_card(
                     .color(theme::TEXT_SECONDARY),
             )
             .on_hover_text(
-                "Automatically release all Job Objects and restore CPU Sets, affinities, priorities, EcoQoS, and power plan when quitting CoreAlloc.",
+                "Automatically release all Job Objects and restore CPU Sets, affinities, priorities, EcoQoS, and power plan when quitting System Budgeter.",
             );
         });
 
@@ -653,7 +670,7 @@ fn render_background_settings_card(
                     }),
             )
             .on_hover_text(
-                "Uses low-privilege Windows CPU Sets (SetProcessDefaultCpuSets / SetThreadSelectedCpuSets) with zero memory injection.\nIf Riot Vanguard or another kernel anti-cheat restricts the game handle, CoreAlloc silently skips it and gracefully falls back to isolating background apps.",
+                "Uses low-privilege Windows CPU Sets (SetProcessDefaultCpuSets / SetThreadSelectedCpuSets) with zero memory injection.\nIf Riot Vanguard or another kernel anti-cheat restricts the game handle, System Budgeter silently skips it and gracefully falls back to isolating background apps.",
             );
         });
 
@@ -683,7 +700,7 @@ fn render_background_settings_card(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let quit_btn = egui::Button::new(
-                    RichText::new("Quit CoreAlloc & Restore All")
+                    RichText::new("Quit System Budgeter & Restore All")
                         .size(12.0)
                         .strong()
                         .color(theme::STATUS_DANGER),
@@ -698,7 +715,7 @@ fn render_background_settings_card(
                 if ui
                     .add(quit_btn)
                     .on_hover_text(
-                        "Restores all modified processes, clears CPU Sets/affinities, removes the system tray icon, and fully exits CoreAlloc.",
+                        "Restores all modified processes, clears CPU Sets/affinities, removes the system tray icon, and fully exits System Budgeter.",
                     )
                     .clicked()
                 {

@@ -10,6 +10,8 @@ pub const BG_INPUT: Color32 = Color32::from_rgb(11, 14, 20); // #0B0E14
 
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 45, 58); // #262D3A
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(56, 67, 86); // #384356
+/// Contrasting unfilled track color for sliders/checkboxes on both `BG_SURFACE` and `BG_ELEVATED`.
+pub const SLIDER_RAIL_BG: Color32 = Color32::from_rgb(66, 80, 106); // #42506A
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 244, 248); // #F0F4F8
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 184); // #94A3B8
@@ -120,36 +122,40 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
     visuals.menu_rounding = Rounding::same(6.0);
 
-    visuals.selection.bg_fill = with_alpha(ACCENT_GAME, 64);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_GAME);
+    // Enable filled slider rails globally with a high-contrast tactical accent.
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
+    visuals.selection.bg_fill = Color32::from_rgb(36, 138, 196);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
 
-    // Widget states
+    // Widget states: keep `bg_fill` (slider rails, handles, checkboxes) clearly brighter than
+    // both `BG_SURFACE` and `BG_ELEVATED`, while `weak_bg_fill` styles buttons & DragValue boxes.
     visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.weak_bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
 
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = SLIDER_RAIL_BG;
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(36, 44, 58);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.75_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.rounding = Rounding::same(5.0);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 44, 58);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 44, 58);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(84, 102, 134);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 56, 74);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
     visuals.widgets.hovered.rounding = Rounding::same(5.0);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(44, 54, 72);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(44, 54, 72);
+    visuals.widgets.active.bg_fill = ACCENT_CYAN;
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(54, 66, 88);
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
+    visuals.widgets.active.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
     visuals.widgets.active.rounding = Rounding::same(5.0);
 
-    visuals.widgets.open.bg_fill = BG_ELEVATED;
-    visuals.widgets.open.weak_bg_fill = BG_ELEVATED;
+    visuals.widgets.open.bg_fill = Color32::from_rgb(44, 54, 72);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(44, 54, 72);
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.open.rounding = Rounding::same(5.0);
@@ -160,7 +166,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.window_margin = Margin::same(12.0);
-    style.spacing.slider_width = 135.0;
+    style.spacing.slider_width = 160.0;
+    style.spacing.slider_rail_height = 8.0;
     style.spacing.combo_width = 140.0;
     style.spacing.scroll = egui::style::ScrollStyle::thin();
 
@@ -186,6 +193,35 @@ pub fn apply_theme(ctx: &egui::Context) {
     .into();
 
     ctx.set_style(style);
+}
+
+/// Renders an `egui::Slider` with guaranteed high-contrast rail, accent trailing fill,
+/// crisp circular handle, and explicit track width so it is never hidden or clipped.
+pub fn add_accent_slider(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    accent: Color32,
+    slider_width: f32,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = slider_width.max(100.0);
+        ui.spacing_mut().slider_rail_height = 8.0;
+        let visuals = ui.visuals_mut();
+        visuals.slider_trailing_fill = true;
+        visuals.selection.bg_fill = accent;
+        visuals.widgets.inactive.bg_fill = SLIDER_RAIL_BG;
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.75_f32, TEXT_PRIMARY);
+        visuals.widgets.hovered.bg_fill = accent;
+        visuals.widgets.hovered.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+        visuals.widgets.active.bg_fill = Color32::WHITE;
+        visuals.widgets.active.fg_stroke = Stroke::new(2.0_f32, accent);
+        ui.add(
+            slider
+                .trailing_fill(true)
+                .handle_shape(egui::style::HandleShape::Circle),
+        )
+    })
+    .inner
 }
 
 /// Primary elevated slate card container (`#161B22` with crisp 1px `#262D3A` border).
@@ -260,5 +296,17 @@ mod tests {
             ACCENT_AMBER
         );
         assert_eq!(mode_accent_color(CoreRestrictionMode::None), TEXT_MUTED);
+    }
+
+    #[test]
+    fn slider_theme_visuals_contrast_against_card_backgrounds() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let style = ctx.style();
+        assert!(style.visuals.slider_trailing_fill);
+        assert_ne!(style.visuals.widgets.inactive.bg_fill, BG_ELEVATED);
+        assert_ne!(style.visuals.widgets.inactive.bg_fill, BG_SURFACE);
+        assert!(style.spacing.slider_width >= 140.0);
+        assert!(style.spacing.slider_rail_height >= 6.0);
     }
 }
