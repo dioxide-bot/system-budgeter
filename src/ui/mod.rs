@@ -114,6 +114,7 @@ impl eframe::App for SystemBudgeterApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
                 TrayCommand::ToggleEnforcement => {
                     let status = self.engine.lock().ok().map(|mut engine| {

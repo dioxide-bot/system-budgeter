@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use system_budgeter::allocator::AllocatorEngine;
 use system_budgeter::branding::{APP_NAME, APP_SLUG};
-use system_budgeter::platform::tray::TrayController;
+use system_budgeter::platform::tray::{SingleInstanceGuard, TrayController};
 use system_budgeter::platform::TrayStatusUpdate;
 
 fn main() -> eframe::Result<()> {
@@ -32,6 +32,13 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Enforce single running instance on Windows before spawning tray icon or GUI.
+    // If another instance is already running (e.g. minimized in the system tray),
+    // wake & focus its existing window and exit cleanly without duplicating the tray icon.
+    let Some(_single_instance) = SingleInstanceGuard::acquire_or_wake_existing() else {
+        return Ok(());
+    };
+
     let mut engine = AllocatorEngine::new(demo_mode);
     // Perform an initial snapshot so the UI and tray immediately have telemetry on frame 1.
     engine.tick();
@@ -42,8 +49,8 @@ fn main() -> eframe::Result<()> {
     let shared_engine = Arc::new(Mutex::new(engine));
 
     // Spawn native system tray icon controller (no-op stub on non-Windows platforms).
-    let (_tray_controller, tray_rx, tray_handle) = TrayController::spawn();
-    tray_handle.update_status(initial_tray_status.clone());
+    let (mut tray_controller, tray_rx, tray_handle) =
+        TrayController::spawn_with_status(initial_tray_status.clone());
 
     // Spawn dedicated background watchdog thread so rules, CPU Sets, and auto-game detection
     // continue running reliably even while the main window is hidden in the system tray.
@@ -108,6 +115,10 @@ fn main() -> eframe::Result<()> {
     if let Ok(mut guard) = shared_engine.lock() {
         guard.shutdown_restore();
     }
+
+    // Deterministically remove the system tray icon (`NIM_DELETE`) and join the tray thread
+    // before `_single_instance` drops on exit.
+    tray_controller.shutdown();
 
     result
 }

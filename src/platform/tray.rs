@@ -1,6 +1,152 @@
 use crate::branding::APP_NAME;
 use crate::platform::TrayStatusUpdate;
 
+/// Named Windows kernel mutex enforcing a single running instance per user logon session.
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\SystemBudgeter_SingleInstance_Mutex";
+
+/// Hidden Win32 tray host window class name used for both tray callbacks and single-instance wakeup.
+pub const TRAY_CLASS_NAME: &str = "SystemBudgeterTrayWindow";
+
+/// Hidden Win32 tray host window title matched by `FindWindowW` when waking an existing instance.
+pub const TRAY_WINDOW_TITLE: &str = "SystemBudgeterTrayHost";
+
+/// Operations emitted by [`TrayIconMachine`] to drive `Shell_NotifyIconW` without ever duplicating icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayIconAction {
+    /// Register the tray icon once (`NIM_ADD` with `NIF_MESSAGE | NIF_ICON | NIF_TIP`).
+    Add,
+    /// Update ONLY the tooltip text on an already-added icon (`NIM_MODIFY` with `NIF_TIP`).
+    ModifyTip,
+    /// Remove the tray icon (`NIM_DELETE`) — best-effort idempotent cleanup.
+    Delete,
+}
+
+/// Deterministic state machine guarding `Shell_NotifyIconW` lifecycle invariants:
+/// - `NIM_ADD` is emitted at most once on window creation (or after `NIM_DELETE` when a valid
+///   non-zero `TaskbarCreated` message fires).
+/// - Tooltip/status updates (including switching presets/profiles) ONLY emit `NIM_MODIFY` when
+///   `icon_added` is true and the formatted tooltip actually changed — NEVER `NIM_ADD`.
+/// - Shutdown/teardown always emits `NIM_DELETE` once if `NIM_ADD` was ever attempted, preventing
+///   ghost tray icons even if Explorer timed out on the initial `NIM_ADD`.
+#[derive(Clone, Debug)]
+pub struct TrayIconMachine {
+    icon_added: bool,
+    icon_add_attempted: bool,
+    taskbar_created_msg: u32,
+    last_tooltip: Option<String>,
+}
+
+impl TrayIconMachine {
+    pub fn new(taskbar_created_msg: u32) -> Self {
+        Self {
+            icon_added: false,
+            icon_add_attempted: false,
+            taskbar_created_msg,
+            last_tooltip: None,
+        }
+    }
+
+    pub fn is_icon_added(&self) -> bool {
+        self.icon_added
+    }
+
+    pub fn taskbar_created_msg(&self) -> u32 {
+        self.taskbar_created_msg
+    }
+
+    /// Emits `Some(TrayIconAction::Add)` at most once when the hidden tray window is created.
+    pub fn on_window_created(&mut self, initial_tooltip: String) -> Option<TrayIconAction> {
+        if self.icon_added || self.icon_add_attempted {
+            return None;
+        }
+        self.icon_add_attempted = true;
+        self.last_tooltip = Some(initial_tooltip);
+        Some(TrayIconAction::Add)
+    }
+
+    /// Records the boolean outcome of `Shell_NotifyIconW(NIM_ADD, ...)`.
+    pub fn mark_add_result(&mut self, succeeded: bool) {
+        self.icon_added = succeeded;
+    }
+
+    /// Evaluates a tooltip/status update (e.g. preset switch, enforcement toggle, game detection).
+    ///
+    /// Strictly NEVER returns [`TrayIconAction::Add`]. Returns `Some(TrayIconAction::ModifyTip)`
+    /// ONLY when `icon_added` is true and the formatted tooltip string changed.
+    pub fn on_tooltip_update(&mut self, next_tooltip: String) -> Option<TrayIconAction> {
+        if !self.icon_added {
+            self.last_tooltip = Some(next_tooltip);
+            return None;
+        }
+        if self.last_tooltip.as_deref() == Some(next_tooltip.as_str()) {
+            return None;
+        }
+        self.last_tooltip = Some(next_tooltip);
+        Some(TrayIconAction::ModifyTip)
+    }
+
+    /// Evaluates an incoming window message for `TaskbarCreated` recovery.
+    ///
+    /// Ignores `taskbar_created_msg == 0` and any unrelated `msg`. When Explorer genuinely
+    /// broadcasts `TaskbarCreated`, emits `[Delete, Add]` so any stale entry is cleared before
+    /// re-adding the single icon.
+    pub fn on_taskbar_message(&mut self, msg: u32, current_tooltip: String) -> Vec<TrayIconAction> {
+        if self.taskbar_created_msg == 0 || msg != self.taskbar_created_msg {
+            return Vec::new();
+        }
+        self.icon_added = false;
+        self.icon_add_attempted = true;
+        self.last_tooltip = Some(current_tooltip);
+        vec![TrayIconAction::Delete, TrayIconAction::Add]
+    }
+
+    /// Emits `Some(TrayIconAction::Delete)` once on shutdown if `NIM_ADD` was ever attempted,
+    /// and `None` on any subsequent call.
+    pub fn on_shutdown(&mut self) -> Option<TrayIconAction> {
+        if self.icon_added || self.icon_add_attempted {
+            self.icon_added = false;
+            self.icon_add_attempted = false;
+            Some(TrayIconAction::Delete)
+        } else {
+            None
+        }
+    }
+}
+
+/// Result of evaluating a named OS mutex acquisition attempt for single-instance enforcement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleInstanceDecision {
+    /// This process owns the mutex and is the sole running instance.
+    PrimaryInstance,
+    /// Another instance already holds the mutex; wake its window and exit cleanly.
+    AlreadyRunning,
+}
+
+/// Pure classifier mapping Win32 `CreateMutexW` handle validity and `GetLastError()` code
+/// into a single-instance startup decision.
+pub fn classify_mutex_result(
+    handle_is_valid: bool,
+    last_error: u32,
+    err_already_exists: u32,
+    err_access_denied: u32,
+) -> SingleInstanceDecision {
+    if !handle_is_valid {
+        // If an elevated primary instance created `Local\SystemBudgeter_SingleInstance_Mutex`,
+        // a non-elevated second launch receives NULL + `ERROR_ACCESS_DENIED`.
+        if last_error == err_access_denied || last_error == err_already_exists {
+            return SingleInstanceDecision::AlreadyRunning;
+        }
+        // Fail open on unexpected OS error rather than permanently blocking launch.
+        return SingleInstanceDecision::PrimaryInstance;
+    }
+
+    if last_error == err_already_exists {
+        SingleInstanceDecision::AlreadyRunning
+    } else {
+        SingleInstanceDecision::PrimaryInstance
+    }
+}
+
 /// Formats the system tray tooltip text shown on hover (max 127 UTF-16 code units on Windows).
 pub fn format_tray_tooltip(status: &TrayStatusUpdate) -> String {
     let raw = if status.enforcement_active {
@@ -41,35 +187,45 @@ mod platform_impl {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM,
+        CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FALSE, HANDLE,
+        HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, TRUE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
+    use windows_sys::Win32::System::Console::{
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
+        CTRL_SHUTDOWN_EVENT,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, CREATESTRUCTW,
-        GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSEXW, WS_OVERLAPPED,
+        AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+        FindWindowW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+        UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING,
+        MSG, MSGFLT_ALLOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+        WS_OVERLAPPED,
     };
 
-    use super::format_tray_tooltip;
+    use super::{
+        classify_mutex_result, format_tray_tooltip, SingleInstanceDecision, TrayIconAction,
+        TrayIconMachine, SINGLE_INSTANCE_MUTEX_NAME, TRAY_CLASS_NAME, TRAY_WINDOW_TITLE,
+    };
     use crate::branding::{logo_bgra, APP_NAME};
     use crate::platform::{TrayCommand, TrayStatusUpdate};
 
@@ -77,14 +233,16 @@ mod platform_impl {
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
     const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
+    const WM_APP_SHOW_EXISTING: u32 = WM_APP + 4;
 
     const IDM_OPEN: usize = 1001;
     const IDM_TOGGLE_ENFORCEMENT: usize = 1002;
     const IDM_RESTORE_ALL: usize = 1003;
     const IDM_QUIT: usize = 1004;
 
-    const TRAY_CLASS_NAME: &str = "SystemBudgeterTrayWindow";
-    const TRAY_WINDOW_TITLE: &str = "SystemBudgeterTrayHost";
+    /// Global active tray host `HWND` used by the Win32 console/logoff handler to guarantee
+    /// immediate `NIM_DELETE` cleanup on Ctrl+C, console close, logoff, or shutdown.
+    static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -95,6 +253,126 @@ mod platform_impl {
         for (slot, unit) in dest.iter_mut().take(127).zip(text.encode_utf16()) {
             *slot = unit;
         }
+    }
+
+    /// Best-effort synchronous `NIM_DELETE` for a given tray host `HWND`.
+    unsafe fn delete_icon_raw(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    /// Win32 console/session control handler ensuring zero ghost tray icons on Ctrl+C or logoff.
+    unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+        match ctrl_type {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT => {
+                let hwnd_raw = ACTIVE_TRAY_HWND.swap(0, Ordering::AcqRel);
+                if hwnd_raw != 0 {
+                    let hwnd = hwnd_raw as HWND;
+                    delete_icon_raw(hwnd);
+                    PostMessageW(hwnd, WM_TRAY_SHUTDOWN, 0, 0);
+                }
+            }
+            _ => {}
+        }
+        // Return FALSE so default termination / app handlers still proceed normally.
+        FALSE
+    }
+
+    /// RAII guard owning the named Windows single-instance mutex (`Local\SystemBudgeter_SingleInstance_Mutex`).
+    /// Keep alive for the full duration of `main()` and drop cleanly on exit.
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Win32 mutex handles are process-wide kernel objects closed exclusively once on `Drop`.
+    unsafe impl Send for SingleInstanceGuard {}
+    unsafe impl Sync for SingleInstanceGuard {}
+
+    impl SingleInstanceGuard {
+        /// Attempts to claim the single-instance mutex.
+        ///
+        /// - Returns `Some(SingleInstanceGuard)` if this is the sole running instance.
+        /// - Returns `None` if another instance is already running, after notifying the
+        ///   existing instance's hidden tray host window (`WM_APP_SHOW_EXISTING`) so it
+        ///   immediately restores and focuses its window without creating a duplicate tray icon.
+        pub fn acquire_or_wake_existing() -> Option<Self> {
+            Self::acquire_named(SINGLE_INSTANCE_MUTEX_NAME, true)
+        }
+
+        pub(crate) fn acquire_named(
+            mutex_name: &str,
+            wake_existing_on_conflict: bool,
+        ) -> Option<Self> {
+            let name_w = to_wide_null(mutex_name);
+            // SAFETY: `name_w` is null-terminated UTF-16; `bInitialOwner = FALSE` keeps the named
+            // kernel object alive for the handle's lifetime without thread-affinity requirements.
+            let raw = unsafe { CreateMutexW(ptr::null(), FALSE, name_w.as_ptr()) };
+            let last_err = unsafe { GetLastError() };
+            let handle_valid = !raw.is_null() && raw != INVALID_HANDLE_VALUE;
+
+            match classify_mutex_result(
+                handle_valid,
+                last_err,
+                ERROR_ALREADY_EXISTS,
+                ERROR_ACCESS_DENIED,
+            ) {
+                SingleInstanceDecision::AlreadyRunning => {
+                    if handle_valid {
+                        // SAFETY: Closing our duplicate handle to the existing mutex before exiting.
+                        unsafe {
+                            CloseHandle(raw);
+                        }
+                    }
+                    if wake_existing_on_conflict {
+                        wake_existing_instance();
+                    }
+                    None
+                }
+                SingleInstanceDecision::PrimaryInstance => Some(Self {
+                    handle: if handle_valid { raw } else { ptr::null_mut() },
+                }),
+            }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.handle` is exclusively owned by this guard.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Finds the existing instance's hidden tray host window (`SystemBudgeterTrayWindow` /
+    /// `SystemBudgeterTrayHost`) and posts `WM_APP_SHOW_EXISTING` to restore & focus its UI.
+    fn wake_existing_instance() -> bool {
+        let class_w = to_wide_null(TRAY_CLASS_NAME);
+        let title_w = to_wide_null(TRAY_WINDOW_TITLE);
+
+        // Briefly retry in case the first instance just started and is still registering its
+        // hidden tray window (e.g. accidental rapid double-click on the executable).
+        for attempt in 0..5 {
+            // SAFETY: Both strings are null-terminated UTF-16; `PostMessageW` is asynchronous.
+            let hwnd = unsafe { FindWindowW(class_w.as_ptr(), title_w.as_ptr()) };
+            if !hwnd.is_null() {
+                return unsafe { PostMessageW(hwnd, WM_APP_SHOW_EXISTING, 0, 0) != 0 };
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        false
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -192,6 +470,7 @@ mod platform_impl {
         egui_ctx: Mutex<Option<eframe::egui::Context>>,
         status: Mutex<TrayStatusUpdate>,
         hwnd: AtomicIsize,
+        shutdown_requested: AtomicBool,
     }
 
     impl TrayShared {
@@ -202,18 +481,24 @@ mod platform_impl {
                 }
             }
         }
+
+        fn current_tooltip(&self) -> String {
+            self.status
+                .lock()
+                .map(|s| format_tray_tooltip(&s))
+                .unwrap_or_else(|_| format!("{} — Idle (Background)", APP_NAME))
+        }
     }
 
     struct TrayWindowState {
         shared: Arc<TrayShared>,
         cmd_tx: mpsc::Sender<TrayCommand>,
         hicon: HICON,
-        taskbar_created_msg: u32,
-        icon_added: bool,
+        machine: TrayIconMachine,
     }
 
     impl TrayWindowState {
-        fn build_notify_icon_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
+        fn build_add_notify_icon_data(&self, hwnd: HWND, tooltip: &str) -> NOTIFYICONDATAW {
             let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
@@ -221,63 +506,75 @@ mod platform_impl {
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
             nid.hIcon = self.hicon;
-
-            let tooltip = self
-                .shared
-                .status
-                .lock()
-                .map(|s| format_tray_tooltip(&s))
-                .unwrap_or_else(|_| format!("{} — Idle (Background)", APP_NAME));
-            write_tip_utf16(&mut nid.szTip, &tooltip);
+            write_tip_utf16(&mut nid.szTip, tooltip);
             nid
         }
 
-        fn add_icon(&mut self, hwnd: HWND) {
-            let nid = self.build_notify_icon_data(hwnd);
-            // SAFETY: `nid` is initialized with `cbSize`, valid `hwnd`, `hIcon`, and null-terminated `szTip`.
-            if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
-                self.icon_added = true;
-            }
-        }
-
-        fn update_tooltip(&mut self, hwnd: HWND) {
-            if !self.icon_added {
-                self.add_icon(hwnd);
-                return;
-            }
+        fn build_modify_tip_data(&self, hwnd: HWND, tooltip: &str) -> NOTIFYICONDATAW {
             let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
             nid.uID = TRAY_ICON_ID;
             nid.uFlags = NIF_TIP;
+            write_tip_utf16(&mut nid.szTip, tooltip);
+            nid
+        }
 
-            let tooltip = self
-                .shared
-                .status
-                .lock()
-                .map(|s| format_tray_tooltip(&s))
-                .unwrap_or_else(|_| format!("{} — Idle (Background)", APP_NAME));
-            write_tip_utf16(&mut nid.szTip, &tooltip);
-
-            // SAFETY: Updating tooltip text on an existing tray icon.
-            unsafe {
-                Shell_NotifyIconW(NIM_MODIFY, &nid);
+        fn execute_action(&mut self, hwnd: HWND, action: TrayIconAction, tooltip: &str) {
+            match action {
+                TrayIconAction::Add => {
+                    let nid = self.build_add_notify_icon_data(hwnd, tooltip);
+                    // SAFETY: `nid` is initialized with `cbSize`, valid `hwnd`, `hIcon`, and null-terminated `szTip`.
+                    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0;
+                    self.machine.mark_add_result(ok);
+                }
+                TrayIconAction::ModifyTip => {
+                    let nid = self.build_modify_tip_data(hwnd, tooltip);
+                    // SAFETY: Updating ONLY tooltip text (`uFlags = NIF_TIP`) on an existing tray icon.
+                    unsafe {
+                        Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    }
+                }
+                TrayIconAction::Delete => {
+                    // SAFETY: Best-effort idempotent removal of our `(hwnd, TRAY_ICON_ID)` icon.
+                    unsafe {
+                        delete_icon_raw(hwnd);
+                    }
+                }
             }
         }
 
+        fn add_icon_once(&mut self, hwnd: HWND) {
+            let tooltip = self.shared.current_tooltip();
+            if let Some(action) = self.machine.on_window_created(tooltip.clone()) {
+                self.execute_action(hwnd, action, &tooltip);
+            }
+        }
+
+        fn update_tooltip(&mut self, hwnd: HWND) {
+            let tooltip = self.shared.current_tooltip();
+            // `on_tooltip_update` NEVER emits `TrayIconAction::Add` — only `ModifyTip` if added.
+            if let Some(action) = self.machine.on_tooltip_update(tooltip.clone()) {
+                self.execute_action(hwnd, action, &tooltip);
+            }
+        }
+
+        fn handle_taskbar_created(&mut self, hwnd: HWND, msg: u32) -> bool {
+            let tooltip = self.shared.current_tooltip();
+            let actions = self.machine.on_taskbar_message(msg, tooltip.clone());
+            if actions.is_empty() {
+                return false;
+            }
+            for action in actions {
+                self.execute_action(hwnd, action, &tooltip);
+            }
+            true
+        }
+
         fn remove_icon(&mut self, hwnd: HWND) {
-            if !self.icon_added {
-                return;
+            if let Some(action) = self.machine.on_shutdown() {
+                self.execute_action(hwnd, action, "");
             }
-            let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
-            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_ICON_ID;
-            // SAFETY: Removing our tray icon before destroying the window.
-            unsafe {
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
-            self.icon_added = false;
         }
 
         fn emit_command(&self, cmd: TrayCommand) {
@@ -374,9 +671,7 @@ mod platform_impl {
         }
         let state = &mut *state_ptr;
 
-        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            state.icon_added = false;
-            state.add_icon(hwnd);
+        if state.handle_taskbar_created(hwnd, msg) {
             return 0;
         }
 
@@ -398,9 +693,19 @@ mod platform_impl {
                 state.update_tooltip(hwnd);
                 0
             }
-            WM_TRAY_SHUTDOWN => {
+            WM_APP_SHOW_EXISTING => {
+                state.emit_command(TrayCommand::ShowWindow);
+                0
+            }
+            WM_TRAY_SHUTDOWN | WM_CLOSE => {
                 state.remove_icon(hwnd);
                 DestroyWindow(hwnd);
+                0
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    state.remove_icon(hwnd);
+                }
                 0
             }
             WM_DESTROY => {
@@ -421,7 +726,8 @@ mod platform_impl {
     }
 
     impl TrayHandle {
-        /// Registers the `egui::Context` so tray clicks immediately wake `eframe::App::update`.
+        /// Registers the `egui::Context` so tray clicks and second-instance launches immediately
+        /// wake `eframe::App::update`.
         pub fn set_egui_context(&self, ctx: eframe::egui::Context) {
             if let Ok(mut guard) = self.shared.egui_ctx.lock() {
                 *guard = Some(ctx);
@@ -429,11 +735,16 @@ mod platform_impl {
         }
 
         /// Updates the live tray tooltip and dynamic Engage/Pause menu label.
+        ///
+        /// Only posts `WM_TRAY_UPDATE_TIP` (`NIM_MODIFY` with `NIF_TIP`) when the rendered
+        /// tooltip string actually changes — never triggers `NIM_ADD`.
         pub fn update_status(&self, status: TrayStatusUpdate) {
-            let changed = if let Ok(mut guard) = self.shared.status.lock() {
+            let tooltip_changed = if let Ok(mut guard) = self.shared.status.lock() {
                 if *guard != status {
+                    let prev_tip = format_tray_tooltip(&guard);
+                    let next_tip = format_tray_tooltip(&status);
                     *guard = status;
-                    true
+                    prev_tip != next_tip
                 } else {
                     false
                 }
@@ -441,7 +752,7 @@ mod platform_impl {
                 false
             };
 
-            if changed {
+            if tooltip_changed {
                 let hwnd_raw = self.shared.hwnd.load(Ordering::Acquire);
                 if hwnd_raw != 0 {
                     // SAFETY: `hwnd_raw` is a live tray host window posted asynchronously via `PostMessageW`.
@@ -461,15 +772,24 @@ mod platform_impl {
     }
 
     impl TrayController {
-        /// Spawns the hidden Win32 tray window & message loop thread.
+        /// Spawns the hidden Win32 tray window & message loop thread with default initial status.
         pub fn spawn() -> (Self, mpsc::Receiver<TrayCommand>, TrayHandle) {
+            Self::spawn_with_status(TrayStatusUpdate::default())
+        }
+
+        /// Spawns the hidden Win32 tray window & message loop thread pre-populated with `initial_status`
+        /// so the initial `NIM_ADD` carries the exact startup tooltip without an extra update message.
+        pub fn spawn_with_status(
+            initial_status: TrayStatusUpdate,
+        ) -> (Self, mpsc::Receiver<TrayCommand>, TrayHandle) {
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
             let shared = Arc::new(TrayShared {
                 egui_ctx: Mutex::new(None),
-                status: Mutex::new(TrayStatusUpdate::default()),
+                status: Mutex::new(initial_status),
                 hwnd: AtomicIsize::new(0),
+                shutdown_requested: AtomicBool::new(false),
             });
 
             let thread_shared = Arc::clone(&shared);
@@ -498,10 +818,11 @@ mod platform_impl {
                 shared: Arc::clone(&self.shared),
             }
         }
-    }
 
-    impl Drop for TrayController {
-        fn drop(&mut self) {
+        /// Deterministically removes the tray icon (`NIM_DELETE`), destroys the hidden tray host
+        /// window, and joins the tray message-loop thread. Safe to call more than once.
+        pub fn shutdown(&mut self) {
+            self.shared.shutdown_requested.store(true, Ordering::SeqCst);
             let hwnd_raw = self.shared.hwnd.swap(0, Ordering::AcqRel);
             if hwnd_raw != 0 {
                 // SAFETY: Signals the tray thread to remove the icon, destroy the window, and quit.
@@ -512,6 +833,12 @@ mod platform_impl {
             if let Some(join) = self.thread.take() {
                 let _ = join.join();
             }
+        }
+    }
+
+    impl Drop for TrayController {
+        fn drop(&mut self) {
+            self.shutdown();
         }
     }
 
@@ -551,8 +878,7 @@ mod platform_impl {
                 shared: Arc::clone(&shared),
                 cmd_tx,
                 hicon,
-                taskbar_created_msg,
-                icon_added: false,
+                machine: TrayIconMachine::new(taskbar_created_msg),
             });
             let state_ptr = Box::into_raw(state_box);
 
@@ -581,17 +907,48 @@ mod platform_impl {
                 return;
             }
 
-            (*state_ptr).add_icon(hwnd);
+            // Allow both single-instance wakeup messages and Explorer's `TaskbarCreated` broadcast
+            // through Windows UIPI so elevated instances still receive them from standard-user processes.
+            let _ = ChangeWindowMessageFilterEx(
+                hwnd,
+                WM_APP_SHOW_EXISTING,
+                MSGFLT_ALLOW,
+                ptr::null_mut(),
+            );
+            if taskbar_created_msg != 0 {
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    taskbar_created_msg,
+                    MSGFLT_ALLOW,
+                    ptr::null_mut(),
+                );
+            }
+
+            (*state_ptr).add_icon_once(hwnd);
+            ACTIVE_TRAY_HWND.store(hwnd as isize, Ordering::Release);
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), TRUE);
             shared.hwnd.store(hwnd as isize, Ordering::Release);
             let _ = ready_tx.send(());
 
-            let mut msg: MSG = zeroed();
-            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > FALSE {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            if !shared.shutdown_requested.load(Ordering::SeqCst) {
+                let mut msg: MSG = zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > FALSE {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            } else {
+                (*state_ptr).remove_icon(hwnd);
+                DestroyWindow(hwnd);
             }
 
             // Guarantee complete cleanup even if the loop exited unexpectedly.
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), FALSE);
+            let _ = ACTIVE_TRAY_HWND.compare_exchange(
+                hwnd as isize,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
             shared.hwnd.store(0, Ordering::Release);
             (*state_ptr).remove_icon(hwnd);
             set_window_user_data(hwnd, 0);
@@ -609,6 +966,19 @@ mod platform_impl {
     use std::sync::{mpsc, Arc, Mutex};
 
     use crate::platform::{TrayCommand, TrayStatusUpdate};
+
+    /// Cross-platform no-op single-instance guard matching the Windows `SingleInstanceGuard` API.
+    pub struct SingleInstanceGuard;
+
+    impl SingleInstanceGuard {
+        pub fn acquire_or_wake_existing() -> Option<Self> {
+            Some(Self)
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {}
+    }
 
     #[derive(Default)]
     struct StubShared {
@@ -644,8 +1014,17 @@ mod platform_impl {
 
     impl TrayController {
         pub fn spawn() -> (Self, mpsc::Receiver<TrayCommand>, TrayHandle) {
+            Self::spawn_with_status(TrayStatusUpdate::default())
+        }
+
+        pub fn spawn_with_status(
+            initial_status: TrayStatusUpdate,
+        ) -> (Self, mpsc::Receiver<TrayCommand>, TrayHandle) {
             let (cmd_tx, cmd_rx) = mpsc::channel();
-            let shared = Arc::new(StubShared::default());
+            let shared = Arc::new(StubShared {
+                egui_ctx: Mutex::new(None),
+                status: Mutex::new(initial_status),
+            });
             let handle = TrayHandle {
                 shared: Arc::clone(&shared),
             };
@@ -661,10 +1040,12 @@ mod platform_impl {
                 shared: Arc::clone(&self.shared),
             }
         }
+
+        pub fn shutdown(&mut self) {}
     }
 }
 
-pub use platform_impl::{TrayController, TrayHandle};
+pub use platform_impl::{SingleInstanceGuard, TrayController, TrayHandle};
 
 #[cfg(test)]
 mod tests {
@@ -738,8 +1119,9 @@ mod tests {
     fn tray_controller_spawn_and_handle_lifecycle_works() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TrayHandle>();
+        assert_send_sync::<SingleInstanceGuard>();
 
-        let (controller, rx, handle) = TrayController::spawn();
+        let (mut controller, rx, handle) = TrayController::spawn();
         handle.update_status(TrayStatusUpdate {
             enforcement_active: true,
             active_game: Some("Valorant".to_string()),
@@ -748,6 +1130,214 @@ mod tests {
         let handle2 = controller.handle();
         handle2.update_status(TrayStatusUpdate::default());
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        controller.shutdown();
         drop(controller);
+    }
+
+    #[test]
+    fn tray_machine_never_calls_add_on_repeated_preset_updates() {
+        let mut machine = TrayIconMachine::new(0xC123);
+        let initial_tip = format_tray_tooltip(&TrayStatusUpdate::default());
+
+        // Initial window creation emits Add exactly once.
+        assert_eq!(
+            machine.on_window_created(initial_tip.clone()),
+            Some(TrayIconAction::Add)
+        );
+        machine.mark_add_result(true);
+        assert!(machine.is_icon_added());
+
+        // Calling on_window_created again must never emit a second Add.
+        assert_eq!(machine.on_window_created(initial_tip), None);
+
+        let mut add_count = 1usize;
+        let mut modify_count = 0usize;
+
+        // Simulate 10 consecutive preset/profile switches while enforced.
+        for i in 0..10 {
+            let status = TrayStatusUpdate {
+                enforcement_active: true,
+                active_game: None,
+                profile_name: format!("Gaming Preset {}", i + 1),
+            };
+            let tip = format_tray_tooltip(&status);
+            match machine.on_tooltip_update(tip) {
+                Some(TrayIconAction::Add) => add_count += 1,
+                Some(TrayIconAction::ModifyTip) => modify_count += 1,
+                Some(TrayIconAction::Delete) => panic!("tooltip update must never delete icon"),
+                None => {}
+            }
+        }
+
+        assert_eq!(
+            add_count, 1,
+            "NIM_ADD must never be called again across preset switches"
+        );
+        assert_eq!(
+            modify_count, 10,
+            "each distinct tooltip change should emit NIM_MODIFY only"
+        );
+
+        // Identical repeated status must be a no-op (no redundant NIM_MODIFY).
+        let same_tip = format_tray_tooltip(&TrayStatusUpdate {
+            enforcement_active: true,
+            active_game: None,
+            profile_name: "Gaming Preset 10".to_string(),
+        });
+        assert_eq!(machine.on_tooltip_update(same_tip), None);
+    }
+
+    #[test]
+    fn tray_machine_never_calls_add_from_tooltip_update_even_when_initial_add_failed() {
+        let mut machine = TrayIconMachine::new(0xC123);
+        assert_eq!(
+            machine.on_window_created("System Budgeter — Idle (Background)".to_string()),
+            Some(TrayIconAction::Add)
+        );
+        // Simulate Explorer returning FALSE (e.g. IPC timeout even when Explorer still showed the icon).
+        machine.mark_add_result(false);
+        assert!(!machine.is_icon_added());
+
+        // Switching presets 10 times must NEVER trigger NIM_ADD or NIM_MODIFY while icon_added is false.
+        for i in 0..10 {
+            let tip = format_tray_tooltip(&TrayStatusUpdate {
+                enforcement_active: true,
+                active_game: None,
+                profile_name: format!("Preset {}", i),
+            });
+            assert_eq!(
+                machine.on_tooltip_update(tip),
+                None,
+                "update_status must never re-issue NIM_ADD"
+            );
+        }
+
+        // Shutdown must STILL emit NIM_DELETE once because NIM_ADD was attempted (zero ghost icons).
+        assert_eq!(machine.on_shutdown(), Some(TrayIconAction::Delete));
+        assert_eq!(machine.on_shutdown(), None);
+    }
+
+    #[test]
+    fn tray_machine_ignores_zero_taskbar_created_message() {
+        let mut machine = TrayIconMachine::new(0);
+        assert_eq!(machine.taskbar_created_msg(), 0);
+        assert_eq!(
+            machine.on_window_created("System Budgeter — Idle (Background)".to_string()),
+            Some(TrayIconAction::Add)
+        );
+        machine.mark_add_result(true);
+
+        // When RegisterWindowMessageW returned 0, msg == 0 (WM_NULL) MUST NOT re-add the icon.
+        assert!(machine
+            .on_taskbar_message(0, "System Budgeter — Idle (Background)".to_string())
+            .is_empty());
+        assert!(machine.is_icon_added());
+    }
+
+    #[test]
+    fn tray_machine_deduplicates_taskbar_created_with_delete_before_add() {
+        const TASKBAR_MSG: u32 = 0xC245;
+        let mut machine = TrayIconMachine::new(TASKBAR_MSG);
+        assert_eq!(
+            machine.on_window_created("System Budgeter — Idle (Background)".to_string()),
+            Some(TrayIconAction::Add)
+        );
+        machine.mark_add_result(true);
+
+        // Unrelated message does nothing.
+        assert!(machine
+            .on_taskbar_message(0xC999, "System Budgeter — Idle (Background)".to_string())
+            .is_empty());
+
+        // Real TaskbarCreated deletes any stale entry first, then adds once.
+        let actions =
+            machine.on_taskbar_message(TASKBAR_MSG, "System Budgeter — Active (CS2)".to_string());
+        assert_eq!(actions, vec![TrayIconAction::Delete, TrayIconAction::Add]);
+        machine.mark_add_result(true);
+        assert!(machine.is_icon_added());
+
+        // Subsequent preset update emits ModifyTip only.
+        assert_eq!(
+            machine.on_tooltip_update("System Budgeter — Active (Valorant)".to_string()),
+            Some(TrayIconAction::ModifyTip)
+        );
+
+        // Shutdown is idempotent.
+        assert_eq!(machine.on_shutdown(), Some(TrayIconAction::Delete));
+        assert_eq!(machine.on_shutdown(), None);
+    }
+
+    #[test]
+    fn single_instance_mutex_classification_handles_primary_duplicate_and_elevated() {
+        const ERR_ALREADY_EXISTS: u32 = 183;
+        const ERR_ACCESS_DENIED: u32 = 5;
+
+        // Fresh mutex created -> primary instance.
+        assert_eq!(
+            classify_mutex_result(true, 0, ERR_ALREADY_EXISTS, ERR_ACCESS_DENIED),
+            SingleInstanceDecision::PrimaryInstance
+        );
+        // Existing mutex opened at same privilege level -> already running.
+        assert_eq!(
+            classify_mutex_result(
+                true,
+                ERR_ALREADY_EXISTS,
+                ERR_ALREADY_EXISTS,
+                ERR_ACCESS_DENIED
+            ),
+            SingleInstanceDecision::AlreadyRunning
+        );
+        // Existing elevated mutex hit by standard-user launch -> NULL + ERROR_ACCESS_DENIED.
+        assert_eq!(
+            classify_mutex_result(
+                false,
+                ERR_ACCESS_DENIED,
+                ERR_ALREADY_EXISTS,
+                ERR_ACCESS_DENIED
+            ),
+            SingleInstanceDecision::AlreadyRunning
+        );
+        // Unexpected OS failure (not already-exists / access-denied) -> fail open as primary.
+        assert_eq!(
+            classify_mutex_result(false, 8, ERR_ALREADY_EXISTS, ERR_ACCESS_DENIED),
+            SingleInstanceDecision::PrimaryInstance
+        );
+    }
+
+    #[test]
+    fn single_instance_guard_constants_and_acquisition_work() {
+        assert_eq!(
+            SINGLE_INSTANCE_MUTEX_NAME,
+            "Local\\SystemBudgeter_SingleInstance_Mutex"
+        );
+        assert_eq!(TRAY_CLASS_NAME, "SystemBudgeterTrayWindow");
+        assert_eq!(TRAY_WINDOW_TITLE, "SystemBudgeterTrayHost");
+
+        #[cfg(not(windows))]
+        {
+            let guard = SingleInstanceGuard::acquire_or_wake_existing();
+            assert!(guard.is_some());
+        }
+
+        #[cfg(windows)]
+        {
+            let test_mutex = format!(
+                "Local\\SystemBudgeter_UnitTest_SingleInstance_{}",
+                std::process::id()
+            );
+            let first = SingleInstanceGuard::acquire_named(&test_mutex, false);
+            assert!(first.is_some(), "first mutex acquisition should succeed");
+            let second = SingleInstanceGuard::acquire_named(&test_mutex, false);
+            assert!(
+                second.is_none(),
+                "second acquisition while held should detect existing instance"
+            );
+            drop(first);
+            let third = SingleInstanceGuard::acquire_named(&test_mutex, false);
+            assert!(
+                third.is_some(),
+                "acquisition after dropping first guard should succeed cleanly"
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="96" height="96" alt="System Budgeter Logo" />
 </p>
 
-<h1 align="center">System Budgeter v2.1.0</h1>
+<h1 align="center">System Budgeter v2.1.1</h1>
 
 <p align="center">
   <strong>Lightweight, anti-cheat-safe Windows CPU Set Setter, Background Core Manager &amp; RAM/CPU Resource Budgeter for competitive gaming.</strong>
@@ -14,7 +14,7 @@ System Budgeter *(formerly CoreAlloc)* combines **CPU Set Setter-style core cont
 
 ## Download for Windows (No Coding Required)
 
-1. Go to the [**Latest Release (System Budgeter v2.1.0)**](https://github.com/dioxide-bot/system-budgeter/releases/latest).
+1. Go to the [**Latest Release (System Budgeter v2.1.1)**](https://github.com/dioxide-bot/system-budgeter/releases/latest).
 2. Download either:
    - [**`SystemBudgeter-Windows-x64.exe`**](https://github.com/dioxide-bot/system-budgeter/releases/latest/download/SystemBudgeter-Windows-x64.exe) — Standalone single-file portable Windows x64 executable with the embedded System Budgeter app icon (no installer required).
    - [**`SystemBudgeter-Windows-x64-Portable.zip`**](https://github.com/dioxide-bot/system-budgeter/releases/latest/download/SystemBudgeter-Windows-x64-Portable.zip) — Portable archive containing `SystemBudgeter.exe`, `README.md`, and `LICENSE`.
@@ -27,9 +27,14 @@ System Budgeter *(formerly CoreAlloc)* combines **CPU Set Setter-style core cont
 
 ---
 
-## What's New in System Budgeter v2.1.0
+## What's New in System Budgeter v2.1.1
 
-### Rebrand & Unified Minimalist Logo
+### Duplicate Tray Icon Fix & Single-Instance Enforcement
+- **Windows Single-Instance Guard:** Uses a named per-session mutex (`Local\SystemBudgeter_SingleInstance_Mutex`) so re-launching System Budgeter while it is minimized to the System Tray brings the existing window forward (including across elevation boundaries via UIPI `ChangeWindowMessageFilterEx`) instead of creating a duplicate tray icon.
+- **Strictly `NIM_MODIFY` on Preset/Status Updates:** A deterministic `TrayIconMachine` state machine guarantees `Shell_NotifyIconW(NIM_ADD)` runs at most once per process; switching presets/profiles only sends `NIM_MODIFY` (`NIF_TIP`) when tooltip text actually changes.
+- **Clean Explorer Recovery & Zero Ghost Icons:** Deduplicates `TaskbarCreated` recovery (`NIM_DELETE` before `NIM_ADD`, guarding `TaskbarCreated != 0`) and guarantees `NIM_DELETE` on exit, `WM_ENDSESSION`, and Win32 console/logoff signals.
+
+### Rebrand & Unified Minimalist Logo (v2.1.0)
 - **New Name & Identity:** Rebranded from CoreAlloc to **System Budgeter**, with seamless automatic migration of existing legacy CoreAlloc profiles and automatic cleanup of legacy `CoreAlloc` startup registry entries.
 - **Crisp Unified Logo Everywhere:** A minimalist dark-obsidian tile with 3 colored resource-budget bars (`#FF4655` Game, `#1DB954` Media, `#5865F2` Comms + `#38BDF8` status indicator) embedded natively in:
   - The Windows `.exe` file icon (`assets/icon.ico`, multi-resolution `16×16` through `256×256`),
@@ -108,7 +113,7 @@ Instead of injecting into or tampering with Valorant, System Budgeter enforces s
 
 ```text
 +-----------------------------------------------------------------------------+
-|                    System Budgeter v2.1.0 Desktop UI                        |
+|                    System Budgeter v2.1.1 Desktop UI                        |
 |                 (Rust + eframe / egui, hides to System Tray)                |
 |  [Dashboard: RAM/CPU Bars]  [CPU Cores & Masks: Heatmap/Grid]  [Settings]   |
 +---------------------+---------------------------------+---------------------+
@@ -116,10 +121,10 @@ Instead of injecting into or tampering with Valorant, System Budgeter enforces s
                       v                                 v
 +----------------------------------------+   +--------------------------------+
 |  AllocatorEngine (src/allocator.rs)    |   | Native Win32 Tray (tray.rs)    |
-|  - Background Watchdog (main.rs)       |   | - Unified logo via branding.rs |
-|  - Auto-Generated & Custom Core Masks  |   | - Dynamic menu & live tooltip  |
+|  - Background Watchdog (main.rs)       |   | - Single-Instance Mutex Guard  |
+|  - Auto-Generated & Custom Core Masks  |   | - TrayIconMachine (NIM_MODIFY) |
 |  - RAM % -> Byte Budget Calculator     |   | - TaskbarCreated recovery      |
-|  - Anti-Cheat Service Hard-Block Guard |   | - Clean NIM_DELETE on Drop     |
+|  - Anti-Cheat Service Hard-Block Guard |   | - Clean NIM_DELETE on shutdown |
 |  - Guaranteed Restore-on-Exit / Drop   |   +--------------------------------+
 +----------+--------------------+--------+
            | PlatformBackend    |
